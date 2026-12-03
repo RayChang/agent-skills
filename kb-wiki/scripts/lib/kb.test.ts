@@ -262,3 +262,50 @@ test("bodyOf: strips the frontmatter block for LF and CRLF pages, and passes thr
   expect(bodyOf("---\r\ntitle: T\r\n---\r\n\r\nBody")).toBe("\r\n\r\nBody")
   expect(bodyOf("No frontmatter")).toBe("No frontmatter")
 })
+
+// ─── aliases ──────────────────────────────────────────────
+
+import { parseAliases } from "./kb"
+
+test("parseAliases: reads an inline list and strips quotes", () => {
+  expect(parseAliases(`title: T\naliases: [DTS, "Deploy Token Service", 'deploy-tokens']\nstatus: seedling`)).toEqual([
+    "DTS",
+    "Deploy Token Service",
+    "deploy-tokens",
+  ])
+})
+
+test("parseAliases: a quoted alias keeps its comma", () => {
+  // Why this is not parseTags: a legal name carries a comma, and a plain split turns
+  // "Acme, Inc." into the two aliases `"Acme` and `Inc."`.
+  expect(parseAliases(`aliases: ["Acme, Inc.", Acme, 'Widgets, Ltd']`)).toEqual([
+    "Acme, Inc.",
+    "Acme",
+    "Widgets, Ltd",
+  ])
+  expect(parseAliases(String.raw`aliases: ["the \"core\", v2", 'it''s, fine']`)).toEqual([`the "core", v2`, "it's, fine"])
+})
+
+test("parseAliases: reads a block list, indented or with the dash at column 0", () => {
+  expect(parseAliases(`aliases:\n  - DTS\n  - "Acme, Inc."\nstatus: seedling`)).toEqual(["DTS", "Acme, Inc."])
+  expect(parseAliases(`title: T\naliases:\n- DTS\n- tokens  # old name\ntags:\n- not-an-alias`)).toEqual(["DTS", "tokens"])
+})
+
+test("parseAliases: a trailing comment is not part of the list", () => {
+  expect(parseAliases(`aliases: [DTS, tokens]  # other names, see [glossary]`)).toEqual(["DTS", "tokens"])
+  expect(parseAliases(`aliases:   # other names\n  - DTS`)).toEqual(["DTS"])
+  // A `#` inside an item is data, as in fmValue.
+  expect(parseAliases(`aliases: [C# basics, "Issue #42"]`)).toEqual(["C# basics", "Issue #42"])
+})
+
+test("parseAliases: an absent or empty field is no aliases, and other keys are never read as one", () => {
+  expect(parseAliases(`title: T\ntags: [alpha, beta]`)).toEqual([])
+  expect(parseAliases(`aliases: []`)).toEqual([])
+  expect(parseAliases(`aliases:`)).toEqual([])
+  expect(parseAliases(`aliases:\ntags:\n  - alpha`)).toEqual([])
+  expect(parseAliases(`old_aliases: [nope]`)).toEqual([])
+})
+
+test("parseAliases: non-ASCII aliases are preserved", () => {
+  expect(parseAliases(`aliases: [部署權杖服務, "Déploiement, v2"]`)).toEqual(["部署權杖服務", "Déploiement, v2"])
+})

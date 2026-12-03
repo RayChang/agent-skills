@@ -323,6 +323,55 @@ export function parseTags(fm: string): string[] {
     .filter(Boolean)
 }
 
+/**
+ * Items of an inline list body, read up to its closing `]`. Commas and brackets inside a
+ * quoted item are data: `"Acme, Inc.", Acme` is two items. A quote opens an item only as
+ * its first character, so `it's` and `5" disk` stay plain text. Anything after the
+ * closing bracket (a trailing comment) is not read.
+ */
+function inlineListItems(afterOpenBracket: string): string[] {
+  const items: string[] = []
+  let current = ""
+  let quote = ""
+  for (let i = 0; i < afterOpenBracket.length; i++) {
+    const ch = afterOpenBracket[i]
+    if (quote) {
+      current += ch
+      if (quote === '"' && ch === "\\") current += afterOpenBracket[++i] ?? ""
+      else if (quote === "'" && ch === "'" && afterOpenBracket[i + 1] === "'") current += afterOpenBracket[++i]
+      else if (ch === quote) quote = ""
+    } else if ((ch === '"' || ch === "'") && current.trim() === "") {
+      quote = ch
+      current += ch
+    } else if (ch === ",") {
+      items.push(current)
+      current = ""
+    } else if (ch === "]") {
+      break
+    } else {
+      current += ch
+    }
+  }
+  items.push(current)
+  return items
+}
+
+/**
+ * Aliases from frontmatter — the other names a page is known by. Inline `[a, "b, c"]` or
+ * a YAML block list. Unlike parseTags (whose scope is frozen), an inline item may hold a
+ * quoted comma: a legal name such as "Acme, Inc." is one alias, not two.
+ */
+export function parseAliases(fm: string): string[] {
+  const inline = fm.match(/^aliases:[ \t]*\[(.*)$/m)
+  if (inline) return inlineListItems(inline[1]).map(yamlScalar).filter(Boolean)
+  const block = fm.match(/^aliases:[ \t]*(?:#.*)?\n((?:[ \t]*-(?:[ \t].*)?(?:\n|$))+)/m)
+  if (!block) return []
+  return block[1]
+    .split("\n")
+    .map((l) => yamlScalar(l.replace(/^[ \t]*-[ \t]*/, "")))
+    .filter(Boolean)
+}
+
 // ─── index.md parsing (pure) ──────────────────────────────
 
 // One index entry: `- [[slug]] — summary` (Overview, category, and Sources lines all
