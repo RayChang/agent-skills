@@ -697,3 +697,108 @@ test("checkSecrets: a raw-source hit is reported against the raw path with its o
   const [wiki] = checkSecrets([page("concepts/a.md", FAKE["github-token"])], [])
   expect(wiki.message).not.toContain("in a raw source")
 })
+
+// ─── open questions ───────────────────────────────────────
+
+import { checkOpenQuestions } from "./lint"
+
+const withQuestions = (...lines: string[]) => ["# T", "", "Body.", "", "## Open Questions", ...lines, "", "## See Also", "- [[concepts/x]]"].join("\n")
+
+test("checkOpenQuestions: a well-formed pair yields only the count of what is still open", () => {
+  const issues = checkOpenQuestions([
+    page(
+      "concepts/retry.md",
+      withQuestions(
+        "- **Open** (2026-12-03) Does the retry budget apply per tenant or globally? — needs: the gateway runbook",
+        "- **Resolved** (2026-12-10) Which queue backs the webhook worker? — [[integrations/webhooks]]",
+      ),
+    ),
+  ])
+  expect(issues).toEqual([
+    {
+      severity: "info",
+      category: "open-question",
+      message: "1 open question on 1 page; oldest raised 2026-12-03",
+      file: "concepts/retry.md",
+    },
+  ])
+})
+
+test("checkOpenQuestions: a missing date, missing text and a Resolved line with no pointer are warnings", () => {
+  const issues = checkOpenQuestions([
+    page(
+      "concepts/a.md",
+      withQuestions(
+        "- **Open** Why is the limit 5?",
+        "- **Open** (2026-12-03)",
+        "- **Resolved** (2026-12-10) Which queue backs the worker?",
+        "- **Resolved** Which cache? — [[concepts/cache]]",
+      ),
+    ),
+  ])
+  expect(issues.filter((i) => i.severity === "warning").map((i) => i.message)).toEqual([
+    "**Open** question has no (YYYY-MM-DD) date",
+    "**Open** question has no text after its date",
+    "**Resolved** question does not say where the answer lives — end it with ` — ` and a page, source or file:line",
+    "**Resolved** question has no (YYYY-MM-DD) date",
+  ])
+  for (const issue of issues) expect(issue.category).toBe("open-question")
+  // Both Open lines still count as open; only one of them carries a date.
+  expect(issues.at(-1)!.message).toBe("2 open questions on 1 page; oldest raised 2026-12-03")
+})
+
+test("checkOpenQuestions: only lines inside the Open Questions section are read", () => {
+  // Regression guard for the reason the section is required: `- **Open** source …` is an
+  // ordinary bullet in any page that discusses licences.
+  const body = [
+    "## Options",
+    "- **Open** source alternatives were rejected",
+    "## Open Questions",
+    "- **Open** (2026-12-01) Is the SLA contractual?",
+    "### Background",
+    "- **Open** (2026-11-20) Still inside: a deeper heading does not end the section",
+    "## See Also",
+    "- **Open** (2026-01-01) After the section — not a question",
+  ].join("\n")
+  const issues = checkOpenQuestions([page("concepts/a.md", body)])
+  expect(issues).toHaveLength(1)
+  expect(issues[0].message).toBe("2 open questions on 1 page; oldest raised 2026-11-20")
+})
+
+test("checkOpenQuestions: the format shown in a code fence is not a question", () => {
+  const body = ["## Open Questions", "```markdown", "- **Open** Why?", "```"].join("\n")
+  expect(checkOpenQuestions([page("concepts/a.md", body)])).toEqual([])
+})
+
+test("checkOpenQuestions: summaries and overview are read; index, logs, MOCs and lint reports are not", () => {
+  const q = (date: string) => `## Open Questions\n- **Open** (${date}) Why?\n`
+  const issues = checkOpenQuestions([
+    page("summaries/runbook.md", q("2026-12-02")),
+    page("overview.md", q("2026-11-01")),
+    page("concepts/a.md", q("2026-12-05")),
+    page("index.md", q("2020-01-01")),
+    page("log/dev.md", q("2020-01-01")),
+    page("concepts/_moc.md", q("2020-01-01")),
+    page("lint-report-2026-12-03.md", q("2020-01-01")),
+  ])
+  expect(issues).toEqual([
+    {
+      severity: "info",
+      category: "open-question",
+      message: "3 open questions on 3 pages; oldest raised 2026-11-01",
+      file: "overview.md",
+    },
+  ])
+})
+
+test("checkOpenQuestions: bullet style, indentation, case, heading level and CRLF do not matter", () => {
+  const body = "### open questions\r\n* **open** (2026-12-03) One?\r\n  - **OPEN** (2026-12-04) Two?\r\n- **resolved** (2026-12-05) Three? — raw/sources/notes.md\r\n"
+  expect(checkOpenQuestions([page("concepts/a.md", body)]).map((i) => i.message)).toEqual([
+    "2 open questions on 1 page; oldest raised 2026-12-03",
+  ])
+})
+
+test("checkOpenQuestions: a KB that never used the section reports nothing", () => {
+  expect(checkOpenQuestions([page("concepts/a.md", "# T\n\n- [ ] a task list\n- **Open** bold bullet\n")])).toEqual([])
+  expect(checkOpenQuestions([page("concepts/a.md", "## Open Questions\n\nNone yet.\n")])).toEqual([])
+})
