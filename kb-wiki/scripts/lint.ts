@@ -29,6 +29,7 @@ import {
   writeText,
   isDirectRun,
   frontmatterOf,
+  bodyOf,
   fmValue,
   parseTags,
   parseAliases,
@@ -424,6 +425,39 @@ export function checkSecrets(
 type Page = { relativePath: string; content: string }
 type Limits = typeof config.lint
 
+const HEADING = /^(#{1,6})\s+(.*?)\s*#*\s*$/
+// Leading whitespace allowed: most wiki claims are bullets, and "directly under the
+// claim" then means a blockquote indented inside the list item.
+const STATUS_BLOCK = /^\s*>\s*\*\*Status:\s*(Outdated|Disputed)\*\*(.*)$/i
+
+/**
+ * The page's `## Current picture` section: its body lines (frontmatter stripped), the
+ * [start, end) range the section's content occupies in them, and whether it is the first
+ * `##` section. Null when the page has none. A heading inside a code fence is an
+ * example, not the section; a deeper `### Current picture` is a subsection of something
+ * else.
+ */
+function currentPictureSection(
+  content: string,
+): { lines: string[]; start: number; end: number; isFirst: boolean } | null {
+  const lines = bodyOf(content).split(/\r?\n/)
+  let inFence = false
+  let sections = 0
+  let found: { start: number; isFirst: boolean } | null = null
+
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(```|~~~)/.test(lines[i])) inFence = !inFence
+    if (inFence) continue
+    const heading = lines[i].match(HEADING)
+    if (!heading || heading[1].length > 2) continue
+    if (found) return { lines, ...found, end: i }
+    if (heading[1].length === 2 && ++sections && heading[2].toLowerCase() === "current picture") {
+      found = { start: i + 1, isFirst: sections === 1 }
+    }
+  }
+  return found ? { lines, ...found, end: lines.length } : null
+}
+
 export function checkOversizedPages(pages: Page[], limits: Limits = config.lint): LintIssue[] {
   const issues: LintIssue[] = []
   for (const page of pages) {
@@ -437,14 +471,64 @@ export function checkOversizedPages(pages: Page[], limits: Limits = config.lint)
         file: page.relativePath,
       })
     } else if (lines > limits.pageInfoLines) {
+      // Splitting is one remedy; the other is a summary a reader can stop at. It only
+      // counts at the top — nobody reaches a summary placed below 400 lines of detail.
+      if (currentPictureSection(page.content)?.isFirst) continue
       issues.push({
         severity: "info",
         category: "oversized",
-        message: `Page is ${lines} lines (over ${limits.pageInfoLines}) — consider splitting it before it crowds out context`,
+        message: `Page is ${lines} lines (over ${limits.pageInfoLines}) — split it, or open it with a "## Current picture" section so a reader can stop at the top`,
         file: page.relativePath,
       })
     }
   }
+  return issues
+}
+
+/**
+ * A `## Current picture` section is a promise that the top of the page is enough. Two
+ * ways it breaks: it grows until it is no longer short, or the page holds an unresolved
+ * `Status: Disputed` block that the section does not mention — the reader who stops at
+ * the top then leaves with a claim the page itself contests. Outdated breadcrumbs need no
+ * line: the section states current values, and the corrected value is one of them.
+ */
+export function checkCurrentPicture(pages: Page[], limits: Limits = config.lint): LintIssue[] {
+  const issues: LintIssue[] = []
+
+  for (const page of pages) {
+    if (isMetaFile(page.relativePath)) continue
+    const section = currentPictureSection(page.content)
+    if (!section) continue
+    const { lines, start, end } = section
+    const body = lines.slice(start, end)
+
+    const size = body.filter((l) => l.trim() !== "").length
+    if (size > limits.currentPictureMaxLines) {
+      issues.push({
+        severity: "info",
+        category: "current-picture",
+        message: `Current picture is ${size} lines (over ${limits.currentPictureMaxLines}) — it is what a reader pays for first; move the detail below it`,
+        file: page.relativePath,
+      })
+    }
+
+    let inFence = false
+    let disputedBelow = false
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*(```|~~~)/.test(lines[i])) inFence = !inFence
+      if (inFence || (i >= start && i < end)) continue
+      if (lines[i].match(STATUS_BLOCK)?.[1].toLowerCase() === "disputed") disputedBelow = true
+    }
+    if (disputedBelow && !/disputed/i.test(body.join("\n"))) {
+      issues.push({
+        severity: "warning",
+        category: "current-picture",
+        message: `Current picture does not surface this page's Status: Disputed block — give each open dispute one line there`,
+        file: page.relativePath,
+      })
+    }
+  }
+
   return issues
 }
 
@@ -690,10 +774,6 @@ export function checkRawDrift(recorded: RecordedSource[], rawHashes: Map<string,
   return issues
 }
 
-// Leading whitespace allowed: most wiki claims are bullets, and "directly under the
-// claim" then means a blockquote indented inside the list item.
-const STATUS_BLOCK = /^\s*>\s*\*\*Status:\s*(Outdated|Disputed)\*\*(.*)$/i
-
 /**
  * `> **Status: Outdated** (YYYY-MM-DD) — why` and `> **Status: Disputed** — what it
  * conflicts with` mark a claim in place instead of silently rewriting it. A block with
@@ -779,7 +859,6 @@ export function checkSeedlingAge(
 
 // ─── Open questions (gaps marked in place) ────────────────
 
-const HEADING = /^(#{1,6})\s+(.*?)\s*#*\s*$/
 const OPEN_QUESTION = /^\s*[-*]\s+\*\*(Open|Resolved)\*\*(.*)$/i
 
 /** Generated or append-only files: a question quoted there is history, not a live gap. */
@@ -1059,6 +1138,7 @@ async function main() {
     ...checkInjectionMarkers(pages, rawTextSources),
     ...checkSecrets(pages, rawTextSources),
     ...checkOversizedPages(pages),
+    ...checkCurrentPicture(pages),
     ...checkIndexSize(pages),
     ...checkTags(pages, parseTagVocabulary(schema)),
     ...checkAliases(pages),

@@ -62,6 +62,9 @@ export const config = {
     // The schema asks for a one-sentence (≤25 words) summary; 200 chars is that with slack.
     oneLinerMaxChars: positiveIntEnv("KB_ONE_LINER_MAX_CHARS", 200),
     seedlingDays: positiveIntEnv("KB_SEEDLING_DAYS", 90),
+    // A long page may open with a `## Current picture` section instead of being split.
+    // It is the part a reader pays for first, so it is capped in non-empty lines.
+    currentPictureMaxLines: positiveIntEnv("KB_CURRENT_PICTURE_MAX_LINES", 30),
   },
 } as const
 

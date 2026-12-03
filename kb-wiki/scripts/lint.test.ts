@@ -151,6 +151,7 @@ const LIMITS = {
   indexMaxBytes: 300,
   oneLinerMaxChars: 40,
   seedlingDays: 90,
+  currentPictureMaxLines: 3,
 }
 const fm = (fields: string) => `---\ntitle: T\ncategory: concepts\n${fields}\n---\n\n# T\n`
 const linesOf = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n") + "\n"
@@ -876,5 +877,96 @@ test("checkAliases: only content pages claim names", () => {
       page("index.md", claim),
       page("lint-report-2026-12-03.md", claim),
     ]),
+  ).toEqual([])
+})
+
+// ─── current picture ──────────────────────────────────────
+
+import { checkCurrentPicture } from "./lint"
+
+// LIMITS: soft 4 lines, hard 8 lines, Current picture at most 3 non-empty lines.
+const pictureFirst = ["# T", "", "## Current picture", "- TTL is 15 minutes → raw/sources/cfg.md", "", "## Details", "more"].join("\n") + "\n"
+
+test("checkOversizedPages: a long page that opens with a Current picture is not asked to split", () => {
+  expect(checkOversizedPages([page("concepts/a.md", pictureFirst)], LIMITS)).toEqual([])
+  // Frontmatter and the H1 come before it; that is still "first".
+  const withFrontmatter = "---\ntitle: T\n---\n\n# T\n## Current picture\n- TTL is 15 minutes\n## Details\n"
+  expect(checkOversizedPages([page("concepts/a.md", withFrontmatter)], LIMITS)).toEqual([])
+})
+
+test("checkOversizedPages: the section only counts when it is the first one", () => {
+  // A reader stops after the top of a page. A summary at the bottom, or the format shown
+  // in a code fence, must not silence the finding.
+  const later = ["# T", "", "## Details", "more", "", "## Current picture", "- late"].join("\n") + "\n"
+  const fenced = ["# T", "", "```markdown", "## Current picture", "```", "", "## Details", "more"].join("\n") + "\n"
+  const deeper = ["# T", "", "### Current picture", "- nested", "", "## Details", "more"].join("\n") + "\n"
+  for (const content of [later, fenced, deeper]) {
+    const issues = checkOversizedPages([page("concepts/a.md", content)], LIMITS)
+    expect(issues.map((i) => i.severity)).toEqual(["info"])
+    expect(issues[0].message).toContain(`split it, or open it with a "## Current picture" section`)
+  }
+})
+
+test("checkOversizedPages: over the hard limit a Current picture is not enough", () => {
+  const issues = checkOversizedPages([page("concepts/a.md", pictureFirst + linesOf(5))], LIMITS)
+  expect(issues.map((i) => i.severity)).toEqual(["warning"])
+})
+
+test("checkCurrentPicture: an over-long section is info, counted in non-empty lines", () => {
+  const body = ["# T", "", "## Current picture", "- one", "", "- two", "- three", "- four", "", "## Details", "x"].join("\n")
+  const issues = checkCurrentPicture([page("concepts/a.md", body)], LIMITS)
+  expect(issues).toEqual([
+    {
+      severity: "info",
+      category: "current-picture",
+      message: "Current picture is 4 lines (over 3) — it is what a reader pays for first; move the detail below it",
+      file: "concepts/a.md",
+    },
+  ])
+  const fits = ["# T", "", "## Current picture", "- one", "", "- two", "- three", "", "## Details", "x"].join("\n")
+  expect(checkCurrentPicture([page("concepts/a.md", fits)], LIMITS)).toEqual([])
+})
+
+test("checkCurrentPicture: a Disputed block below must be surfaced in the section", () => {
+  const dispute = ["## Details", "Sessions live in Redis.", "> **Status: Disputed** — conflicts with [[architecture/sessions]]: Redis vs Postgres"]
+  const silent = ["# T", "", "## Current picture", "- Sessions live in Redis", "", ...dispute].join("\n")
+  const issues = checkCurrentPicture([page("concepts/a.md", silent)], LIMITS)
+  expect(issues).toEqual([
+    {
+      severity: "warning",
+      category: "current-picture",
+      message: "Current picture does not surface this page's Status: Disputed block — give each open dispute one line there",
+      file: "concepts/a.md",
+    },
+  ])
+
+  const surfaced = ["# T", "", "## Current picture", "- Session store is disputed: Redis vs Postgres", "", ...dispute].join("\n")
+  expect(checkCurrentPicture([page("concepts/a.md", surfaced)], LIMITS)).toEqual([])
+})
+
+test("checkCurrentPicture: Outdated breadcrumbs, fenced examples and a dispute inside the section need no extra line", () => {
+  const top = ["# T", "", "## Current picture", "- TTL is 15 minutes", ""]
+  const outdated = [...top, "## Details", "> **Status: Outdated** (2026-10-06) — was 5; now 15"].join("\n")
+  const fenced = [...top, "## Details", "```markdown", "> **Status: Disputed** — example", "```"].join("\n")
+  const inside = ["# T", "", "## Current picture", "- TTL", "  > **Status: Disputed** — conflicts with [[concepts/x]]: 5 vs 15", "", "## Details", "x"].join("\n")
+  for (const content of [outdated, fenced, inside]) {
+    expect(checkCurrentPicture([page("concepts/a.md", content)], LIMITS)).toEqual([])
+  }
+})
+
+test("checkCurrentPicture: pages without the section, and generated files, are never checked", () => {
+  const long = ["# T", "", "## Details", "> **Status: Disputed** — conflicts with [[concepts/x]]", ...Array(10).fill("line")].join("\n")
+  const picture = ["## Current picture", "- 1", "- 2", "- 3", "- 4", "- 5"].join("\n")
+  expect(
+    checkCurrentPicture(
+      [
+        page("concepts/a.md", long),
+        page("summaries/s.md", picture),
+        page("log/dev.md", picture),
+        page("concepts/_moc.md", picture),
+        page("index.md", picture),
+      ],
+      LIMITS,
+    ),
   ).toEqual([])
 })
