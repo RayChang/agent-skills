@@ -96,20 +96,28 @@ Based on [Andrej Karpathy's LLM Wiki pattern](https://gist.github.com/karpathy/4
 | `init` | Initialize the KB, set up directory structure and schema |
 | `ingest` | Process a new source: update wiki pages + write a per-source summary (`summaries/`, the ingest ledger) |
 | `query` | Answer a question from the wiki (facts cited, inference labeled); file substantial answers back |
-| `lint` | Health check: broken links, orphan pages, contradictions, un-ingested sources, **prompt-injection marker scan** (raw + wiki, flagged for human review); plus zero-token hygiene checks: oversized pages, index size, near-duplicate tags, raw sources changed since ingest (`sha256`), Status blocks missing a date or explanation, long-lived seedlings; reports auto-pruned to the newest 3 |
+| `lint` | Health check: broken links, orphan pages, contradictions, un-ingested sources, a **prompt-injection marker scan** and a **secret scan** (raw + wiki, flagged for human review; a secret is reported by line number, never by value); plus zero-token hygiene checks: oversized pages that do not open with a Current picture, index size, near-duplicate tags, an alias claimed by two pages, raw sources changed since ingest (`sha256`), Status blocks missing a date or explanation, long-lived seedlings, Open Questions still unanswered, a `kb/schema.md` older than the installed skill's template (`schema-version`); reports auto-pruned to the newest 3 |
 | `map` | Rebuild index, MOCs, and cross-links |
-| `verify` | Drift audit: check wiki pages against the actual codebase |
+| `verify` | Check wiki pages against ground truth outside the wiki: the actual codebase by default (drift audit), or the raw files under `kb/raw/sources/` (`sources`) |
 | `capture` | Extract design decisions and lessons after a milestone |
 | `migrate` | Upgrade an older KB to the current schema (rebuild schema preserving customizations, backfill the summaries ledger, add overview) |
 
-> 💡 **`verify` ≠ `lint`**: `lint` checks the wiki's *internal* health (broken links, orphans, contradictions); `verify` checks its *external* alignment — whether pages still match the code they describe. Forward-design pages aren't drift; only the current-state claims they assert can drift. Fixes are always re-verified in an independent pass.
+> 💡 **`verify` ≠ `lint`**: `lint` checks the wiki's *internal* health (broken links, orphans, contradictions); `verify` checks its *external* alignment — whether pages still match the code they describe, or the raw files they cite. Forward-design pages aren't drift; only the current-state claims they assert can drift. Fixes are re-checked against the source once. `sources` re-reads each raw file in full, so for a large scope it reports the number and size of the files and waits for your confirmation.
+
+#### 📝 Optional Page Markers
+
+- **`aliases`** (frontmatter): a page's other names — abbreviation, former name, translation, code name. `ingest` checks it first, so one thing does not end up on two pages.
+- **`## Open Questions`**: a question with no answer yet is recorded on the page it concerns, as `- **Open** (date) question — needs: …`; once answered it becomes `- **Resolved** (date) question — [[page]]`.
+- **`## Current picture`**: a page over 400 lines can stay whole if it opens with a summary of at most 30 lines.
+
+All three are optional, and a KB that uses none of them gets no new lint findings. Formats are in the skill's `references/schema.md`.
 
 #### ⚙️ Running the Scripts Directly (lint / map)
 
 `lint` and `map` ship deterministic scripts (Bun recommended; Node ≥ 22.6 also works via `node --experimental-strip-types <script>`, no flag from 23.6) that agents run directly — no LLM tokens spent. `<skill-dir>` is the skill's install directory (the "Base directory" announced when the skill loads — `.claude/skills/kb-wiki`, `.agents/skills/kb-wiki`, etc. depending on deployment). Always run from the **project root**:
 
 ```bash
-bun "<skill-dir>/scripts/lint.ts"                   # structural checks + injection-marker scan
+bun "<skill-dir>/scripts/lint.ts"                   # structural checks + injection and secret scans
 bun "<skill-dir>/scripts/lint.ts" --deep            # + LLM content analysis (contradictions, staleness, gaps)
 bun "<skill-dir>/scripts/map.ts"                    # rebuild index + MOCs (preserves curated one-liners)
 bun "<skill-dir>/scripts/map.ts" --deep             # + LLM cross-link discovery
@@ -132,6 +140,7 @@ Environment variables (all optional):
 | `KB_LINT_MODEL` | Model used by `lint --deep` (contradiction / staleness reasoning) | `claude-opus-5-5` |
 | `KB_MAX_TOKENS` | `--deep` response cap (positive integer; invalid values fall back; streamed — hitting the cap is a hard error, never a silent truncation) | `32000` |
 | `KB_EFFORT` | Reasoning depth for `--deep` (`low`/`medium`/`high`/`xhigh`/`max`) | `high` |
+| `KB_CURRENT_PICTURE_MAX_LINES` | Cap on the non-empty lines of a `## Current picture` section (the other lint thresholds are in `references/schema.md` → Lint Categories) | `30` |
 
 #### 🔐 Trust Boundary & Security
 
@@ -141,6 +150,8 @@ The KB ingests **untrusted** sources and runs shell commands, so every operation
 - **Sanitize before the shell**: category names and any project/user-derived value must pass an `^[a-z][a-z0-9-]*$` allowlist before reaching a Bash command (closes `init` command injection)
 - **No silent propagation**: filed-back content keeps its citations and `origin`; a claim resting on a single external source stays `seedling` and is never laundered into an un-cited "fact" (closes the query→map feedback-loop poisoning)
 - **Quarantine on suspicion**: `lint` scans for prompt-injection / exfiltration markers (instruction-override, role reassignment, `curl … | sh`, secret requests), flagged for human review — never auto-resolved
+- **Secrets are named, never copied**: an API key, token or password found in a source, in code or in config appears in the wiki only as its name (for example `STRIPE_SECRET_KEY`). `lint` scans for well-known credential formats (`secret`) and reports the line number only. It is a tripwire, not a guarantee: a password with no fixed format is not detected
+- **Absence is scoped**: "X is not supported" or "X does not exist" is written as what was searched and when; when the KB has no answer, a query says "Not in the KB" and names where to look
 
 #### 📥 Install
 
@@ -153,6 +164,14 @@ npx skills add RayChang/agent-skills@kb-wiki
 ```bash
 bunx skills add https://github.com/raychang/agent-skills --skill kb-wiki
 ```
+
+After updating, do three things in each project that already has a KB:
+
+1. Run `lint` once. A `schema-version` finding means the project's `kb/schema.md` is older than the new template.
+2. Run `/kb-wiki migrate` to rebuild the schema. It keeps the project's customizations and reports what it kept.
+3. Triage any `secret` finding. A real credential needs rotating, because removing it from a page leaves it in git history.
+
+No existing page needs rewriting or backfilling. Teammates on different skill versions do not break each other: older scripts ignore the new field and sections.
 
 #### 🎬 First-Time Setup (init)
 

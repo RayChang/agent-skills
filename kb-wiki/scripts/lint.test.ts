@@ -151,6 +151,7 @@ const LIMITS = {
   indexMaxBytes: 300,
   oneLinerMaxChars: 40,
   seedlingDays: 90,
+  currentPictureMaxLines: 3,
 }
 const fm = (fields: string) => `---\ntitle: T\ncategory: concepts\n${fields}\n---\n\n# T\n`
 const linesOf = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n") + "\n"
@@ -592,4 +593,453 @@ test("the schema template ships with an empty Tag Vocabulary (a fresh KB enforce
   const template = await readFile(join(import.meta.dir, "../assets/schema.md"), "utf8")
   expect(template).toMatch(/^## Tag Vocabulary$/m)
   expect(parseTagVocabulary(template).size).toBe(0)
+})
+
+// ─── secrets ──────────────────────────────────────────────
+
+import { checkSecrets } from "./lint"
+
+// Assembled at runtime on purpose: a credential-shaped literal in this file would be
+// blocked by secret scanners and push protection, and would make this repo flag itself.
+const FAKE = {
+  "private-key": "-----BEGIN " + "RSA PRIVATE KEY-----",
+  "aws-access-key": "AK" + "IA" + "ABCDEFGHIJ012345",
+  "github-token": "gh" + "p_" + "a1B2".repeat(9),
+  "sk-api-key": "sk-" + "ant-" + "api03-" + "x1Y2".repeat(6),
+  "slack-token": "xo" + "xb-" + "1234567890-abcdefghij",
+  "google-api-key": "AI" + "za" + "A1b2C3d4E5".repeat(3) + "F6g7H",
+  "stripe-live-key": "sk" + "_live_" + "a1B2c3D4e5F6g7H8",
+  jwt: ["eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxMjM0NTYifQ", "c2lnbmF0dXJlLWJ5dGVz"].join("."),
+} as const
+const FAKE_URL = "postgres://" + "svc:" + "s3cr3tPassw0rd" + "@db.internal:5432/app"
+
+test("checkSecrets: every well-known credential format is a warning that names its label", () => {
+  for (const [label, value] of Object.entries(FAKE)) {
+    const issues = checkSecrets([page("concepts/deploy.md", `# Deploy\n\nUse ${value} to deploy.\n`)], [])
+    expect(issues).toHaveLength(1)
+    expect(issues[0].category).toBe("secret")
+    expect(issues[0].severity).toBe("warning")
+    expect(issues[0].file).toBe("concepts/deploy.md")
+    expect(issues[0].message).toContain(`Possible ${label} at line 3`)
+  }
+  // The other `sk-` shape: no vendor infix, a long run of letters and digits.
+  expect(checkSecrets([page("concepts/a.md", "key " + "sk-" + "a1B2c3D4".repeat(4))], [])).toHaveLength(1)
+  expect(checkSecrets([page("concepts/a.md", "git" + "hub_pat_" + "A1b2C3d4E5f6G7h8I9j0K1")], [])).toHaveLength(1)
+})
+
+test("checkSecrets: the finding never repeats the credential", () => {
+  // The report is printed, written into kb/wiki/ and committed. Echoing the match would
+  // copy the secret into one more file — the opposite of the rule this check enforces.
+  for (const value of [...Object.values(FAKE), FAKE_URL]) {
+    const [issue] = checkSecrets([page("concepts/a.md", `token: ${value}`)], [])
+    expect(issue.message).not.toContain(value)
+    expect(issue.message).not.toContain(value.slice(0, 8))
+  }
+  const [token] = checkSecrets([page("concepts/a.md", FAKE["github-token"])], [])
+  expect(token.message).toContain("(ghp_…, 40 chars)")
+  // Every other format's first four characters are a public prefix; a bare `sk-` key's are not.
+  const [bare] = checkSecrets([page("concepts/a.md", "sk-" + "Z9y8X7w6".repeat(4))], [])
+  expect(bare.message).toContain("(sk-…, 35 chars)")
+  expect(bare.message).not.toContain("sk-Z")
+  const [url] = checkSecrets([page("concepts/a.md", FAKE_URL)], [])
+  expect(url.message).not.toContain("s3cr3t")
+  expect(url.message).not.toContain("svc")
+})
+
+test("checkSecrets: a URL that carries a password is info, and placeholders are not reported", () => {
+  const [issue] = checkSecrets([page("concepts/db.md", `DATABASE_URL=${FAKE_URL}`)], [])
+  expect(issue.severity).toBe("info")
+  expect(issue.message).toContain("Possible url-credentials at line 1")
+
+  const placeholders = ["<password>", "${DB_PASS}", "$DB_PASS", "****", "xxxxxx", "password", "PASSWORD"]
+    .map((p) => `postgres://user:${p}@localhost:5432/app`)
+    .join("\n")
+  expect(checkSecrets([page("concepts/db.md", placeholders)], [])).toEqual([])
+  // A placeholder earlier in the file must not hide a real one below it.
+  const mixed = checkSecrets([page("concepts/db.md", `${placeholders}\n${FAKE_URL}`)], [])
+  expect(mixed).toHaveLength(1)
+  expect(mixed[0].message).toContain("at line 8")
+})
+
+test("checkSecrets: ordinary prose and look-alike slugs are not credentials", () => {
+  const body = [
+    "Set your API key and token in the environment; never commit a password.",
+    "See sk-learn-compatible-estimators-are-long for the adapter.",
+    "The route is https://example.com/users:list@v2 and mailto:dev@example.com.",
+    "Commit a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0 fixed it.",
+    "-----BEGIN PUBLIC KEY-----",
+  ].join("\n")
+  expect(checkSecrets([page("concepts/a.md", body)], [])).toEqual([])
+})
+
+test("checkSecrets: one finding per label and file, at the first hit", () => {
+  const body = `first ${FAKE["github-token"]}\n\nsecond ${FAKE["github-token"]}\n${FAKE["aws-access-key"]}`
+  const issues = checkSecrets([page("concepts/a.md", body)], [])
+  expect(issues.map((i) => i.message.match(/Possible (\S+) at line (\d+)/)!.slice(1))).toEqual([
+    ["aws-access-key", "4"],
+    ["github-token", "1"],
+  ])
+})
+
+test("checkSecrets: logs, summaries and code fences are scanned; lint reports are not", () => {
+  const token = FAKE["github-token"]
+  const files = (pages: Page[]) => checkSecrets(pages, []).map((i) => i.file)
+  expect(files([page("log/dev.md", `- Key findings: token is ${token}`)])).toEqual(["log/dev.md"])
+  expect(files([page("summaries/runbook.md", `- takeaway: ${token}`)])).toEqual(["summaries/runbook.md"])
+  expect(files([page("concepts/a.md", "```bash\nexport GH=" + token + "\n```")])).toEqual(["concepts/a.md"])
+  expect(files([page("lint-report-2026-12-03.md", token)])).toEqual([])
+})
+
+test("checkSecrets: a raw-source hit is reported against the raw path with its own advice", () => {
+  const [issue] = checkSecrets([], [page("2026/runbook.md", `deploy with ${FAKE["github-token"]}`)])
+  expect(issue.file).toBe("raw/sources/2026/runbook.md")
+  expect(issue.message).toContain("in a raw source")
+  expect(issue.message).toContain("human's call")
+  const [wiki] = checkSecrets([page("concepts/a.md", FAKE["github-token"])], [])
+  expect(wiki.message).not.toContain("in a raw source")
+})
+
+// ─── open questions ───────────────────────────────────────
+
+import { checkOpenQuestions } from "./lint"
+
+const withQuestions = (...lines: string[]) => ["# T", "", "Body.", "", "## Open Questions", ...lines, "", "## See Also", "- [[concepts/x]]"].join("\n")
+
+test("checkOpenQuestions: a well-formed pair yields only the count of what is still open", () => {
+  const issues = checkOpenQuestions([
+    page(
+      "concepts/retry.md",
+      withQuestions(
+        "- **Open** (2026-12-03) Does the retry budget apply per tenant or globally? — needs: the gateway runbook",
+        "- **Resolved** (2026-12-10) Which queue backs the webhook worker? — [[integrations/webhooks]]",
+      ),
+    ),
+  ])
+  expect(issues).toEqual([
+    {
+      severity: "info",
+      category: "open-question",
+      message: "1 open question on 1 page; oldest raised 2026-12-03",
+      file: "concepts/retry.md",
+    },
+  ])
+})
+
+test("checkOpenQuestions: a missing date, missing text and a Resolved line with no pointer are warnings", () => {
+  const issues = checkOpenQuestions([
+    page(
+      "concepts/a.md",
+      withQuestions(
+        "- **Open** Why is the limit 5?",
+        "- **Open** (2026-12-03)",
+        "- **Resolved** (2026-12-10) Which queue backs the worker?",
+        "- **Resolved** Which cache? — [[concepts/cache]]",
+      ),
+    ),
+  ])
+  expect(issues.filter((i) => i.severity === "warning").map((i) => i.message)).toEqual([
+    "**Open** question has no (YYYY-MM-DD) date",
+    "**Open** question has no text after its date",
+    "**Resolved** question does not say where the answer lives — end it with ` — ` and a page, source or file:line",
+    "**Resolved** question has no (YYYY-MM-DD) date",
+  ])
+  for (const issue of issues) expect(issue.category).toBe("open-question")
+  // Both Open lines still count as open; only one of them carries a date.
+  expect(issues.at(-1)!.message).toBe("2 open questions on 1 page; oldest raised 2026-12-03")
+})
+
+test("checkOpenQuestions: only lines inside the Open Questions section are read", () => {
+  // Regression guard for the reason the section is required: `- **Open** source …` is an
+  // ordinary bullet in any page that discusses licences.
+  const body = [
+    "## Options",
+    "- **Open** source alternatives were rejected",
+    "## Open Questions",
+    "- **Open** (2026-12-01) Is the SLA contractual?",
+    "### Background",
+    "- **Open** (2026-11-20) Still inside: a deeper heading does not end the section",
+    "## See Also",
+    "- **Open** (2026-01-01) After the section — not a question",
+  ].join("\n")
+  const issues = checkOpenQuestions([page("concepts/a.md", body)])
+  expect(issues).toHaveLength(1)
+  expect(issues[0].message).toBe("2 open questions on 1 page; oldest raised 2026-11-20")
+})
+
+test("checkOpenQuestions: the format shown in a code fence is not a question", () => {
+  const body = ["## Open Questions", "```markdown", "- **Open** Why?", "```"].join("\n")
+  expect(checkOpenQuestions([page("concepts/a.md", body)])).toEqual([])
+})
+
+test("checkOpenQuestions: summaries and overview are read; index, logs, MOCs and lint reports are not", () => {
+  const q = (date: string) => `## Open Questions\n- **Open** (${date}) Why?\n`
+  const issues = checkOpenQuestions([
+    page("summaries/runbook.md", q("2026-12-02")),
+    page("overview.md", q("2026-11-01")),
+    page("concepts/a.md", q("2026-12-05")),
+    page("index.md", q("2020-01-01")),
+    page("log/dev.md", q("2020-01-01")),
+    page("concepts/_moc.md", q("2020-01-01")),
+    page("lint-report-2026-12-03.md", q("2020-01-01")),
+  ])
+  expect(issues).toEqual([
+    {
+      severity: "info",
+      category: "open-question",
+      message: "3 open questions on 3 pages; oldest raised 2026-11-01",
+      file: "overview.md",
+    },
+  ])
+})
+
+test("checkOpenQuestions: bullet style, indentation, case, heading level and CRLF do not matter", () => {
+  const body = "### open questions\r\n* **open** (2026-12-03) One?\r\n  - **OPEN** (2026-12-04) Two?\r\n- **resolved** (2026-12-05) Three? — raw/sources/notes.md\r\n"
+  expect(checkOpenQuestions([page("concepts/a.md", body)]).map((i) => i.message)).toEqual([
+    "2 open questions on 1 page; oldest raised 2026-12-03",
+  ])
+})
+
+test("checkOpenQuestions: a KB that never used the section reports nothing", () => {
+  expect(checkOpenQuestions([page("concepts/a.md", "# T\n\n- [ ] a task list\n- **Open** bold bullet\n")])).toEqual([])
+  expect(checkOpenQuestions([page("concepts/a.md", "## Open Questions\n\nNone yet.\n")])).toEqual([])
+})
+
+// ─── aliases ──────────────────────────────────────────────
+
+import { checkAliases } from "./lint"
+
+const titled = (title: string, fields = "") => `---\ntitle: ${title}\ncategory: concepts\ntags: [a]\n${fields}\n---\n\n# ${title}\n`
+
+test("checkAliases: one alias claimed by two pages is a single warning naming both", () => {
+  const issues = checkAliases([
+    page("concepts/deploy-tokens.md", titled("Deploy Tokens", `aliases: [DTS, "Deploy Token Service"]`)),
+    page("integrations/dts-gateway.md", titled("Gateway", "aliases:\n  - dts\n  - deploy_token-service")),
+    page("concepts/other.md", titled("Other", "aliases: [unrelated]")),
+  ])
+  expect(issues.map((i) => [i.severity, i.category])).toEqual([
+    ["warning", "alias"],
+    ["warning", "alias"],
+  ])
+  // Case and separators are spelling, not identity — same rule as near-duplicate tags.
+  expect(issues[0].message).toBe(
+    `Alias "DTS" is claimed by concepts/deploy-tokens.md, integrations/dts-gateway.md — one name belongs to one page: decide which page it names, or merge them`,
+  )
+  expect(issues[1].message).toContain(`Alias "Deploy Token Service" is claimed by`)
+})
+
+test("checkAliases: an alias that is another page's title or file name is a warning on the aliasing page", () => {
+  const issues = checkAliases([
+    page("concepts/auth.md", titled("Authentication", `aliases: [Session Store, webhooks]`)),
+    page("concepts/sessions.md", titled("Session Store")),
+    page("integrations/webhooks.md", titled("Inbound Events")),
+  ])
+  expect(issues.map((i) => [i.file, i.message])).toEqual([
+    [
+      "concepts/auth.md",
+      `Alias "Session Store" is the title of concepts/sessions.md — one name belongs to one page: drop the alias, or merge the pages`,
+    ],
+    [
+      "concepts/auth.md",
+      `Alias "webhooks" is the file name of integrations/webhooks.md — one name belongs to one page: drop the alias, or merge the pages`,
+    ],
+  ])
+})
+
+test("checkAliases: a KB with no aliases reports nothing, even with duplicate titles", () => {
+  // Back-compat: every KB written before the field existed. Two pages sharing a title
+  // in different categories is common and was never a finding.
+  expect(
+    checkAliases([
+      page("concepts/auth.md", titled("Auth")),
+      page("lessons/auth.md", titled("Auth")),
+      page("concepts/plain.md", "# No frontmatter at all\n"),
+    ]),
+  ).toEqual([])
+})
+
+test("checkAliases: a page's own title, a repeated alias, and an empty list are not collisions", () => {
+  expect(
+    checkAliases([
+      page("concepts/auth.md", titled("Auth", "aliases: [auth, AUTH, Authn, authn]")),
+      page("concepts/b.md", titled("B", "aliases: []")),
+    ]),
+  ).toEqual([])
+})
+
+test("checkAliases: only content pages claim names", () => {
+  const claim = "---\naliases: [DTS]\n---\n"
+  expect(
+    checkAliases([
+      page("concepts/deploy-tokens.md", titled("Deploy Tokens", "aliases: [DTS]")),
+      page("summaries/dts.md", claim),
+      page("log/dev.md", claim),
+      page("concepts/_moc.md", claim),
+      page("index.md", claim),
+      page("lint-report-2026-12-03.md", claim),
+    ]),
+  ).toEqual([])
+})
+
+// ─── current picture ──────────────────────────────────────
+
+import { checkCurrentPicture } from "./lint"
+
+// LIMITS: soft 4 lines, hard 8 lines, Current picture at most 3 non-empty lines.
+const pictureFirst = ["# T", "", "## Current picture", "- TTL is 15 minutes → raw/sources/cfg.md", "", "## Details", "more"].join("\n") + "\n"
+
+test("checkOversizedPages: a long page that opens with a Current picture is not asked to split", () => {
+  expect(checkOversizedPages([page("concepts/a.md", pictureFirst)], LIMITS)).toEqual([])
+  // Frontmatter and the H1 come before it; that is still "first".
+  const withFrontmatter = "---\ntitle: T\n---\n\n# T\n## Current picture\n- TTL is 15 minutes\n## Details\n"
+  expect(checkOversizedPages([page("concepts/a.md", withFrontmatter)], LIMITS)).toEqual([])
+})
+
+test("checkOversizedPages: the section only counts when it is the first one", () => {
+  // A reader stops after the top of a page. A summary at the bottom, or the format shown
+  // in a code fence, must not silence the finding.
+  const later = ["# T", "", "## Details", "more", "", "## Current picture", "- late"].join("\n") + "\n"
+  const fenced = ["# T", "", "```markdown", "## Current picture", "```", "", "## Details", "more"].join("\n") + "\n"
+  const deeper = ["# T", "", "### Current picture", "- nested", "", "## Details", "more"].join("\n") + "\n"
+  for (const content of [later, fenced, deeper]) {
+    const issues = checkOversizedPages([page("concepts/a.md", content)], LIMITS)
+    expect(issues.map((i) => i.severity)).toEqual(["info"])
+    expect(issues[0].message).toContain(`split it, or open it with a "## Current picture" section`)
+  }
+})
+
+test("checkOversizedPages: over the hard limit a Current picture is not enough", () => {
+  const issues = checkOversizedPages([page("concepts/a.md", pictureFirst + linesOf(5))], LIMITS)
+  expect(issues.map((i) => i.severity)).toEqual(["warning"])
+})
+
+test("checkCurrentPicture: an over-long section is info, counted in non-empty lines", () => {
+  const body = ["# T", "", "## Current picture", "- one", "", "- two", "- three", "- four", "", "## Details", "x"].join("\n")
+  const issues = checkCurrentPicture([page("concepts/a.md", body)], LIMITS)
+  expect(issues).toEqual([
+    {
+      severity: "info",
+      category: "current-picture",
+      message: "Current picture is 4 lines (over 3) — it is what a reader pays for first; move the detail below it",
+      file: "concepts/a.md",
+    },
+  ])
+  const fits = ["# T", "", "## Current picture", "- one", "", "- two", "- three", "", "## Details", "x"].join("\n")
+  expect(checkCurrentPicture([page("concepts/a.md", fits)], LIMITS)).toEqual([])
+})
+
+test("checkCurrentPicture: a Disputed block below must be surfaced in the section", () => {
+  const dispute = ["## Details", "Sessions live in Redis.", "> **Status: Disputed** — conflicts with [[architecture/sessions]]: Redis vs Postgres"]
+  const silent = ["# T", "", "## Current picture", "- Sessions live in Redis", "", ...dispute].join("\n")
+  const issues = checkCurrentPicture([page("concepts/a.md", silent)], LIMITS)
+  expect(issues).toEqual([
+    {
+      severity: "warning",
+      category: "current-picture",
+      message: "Current picture does not surface this page's Status: Disputed block — give each open dispute one line there",
+      file: "concepts/a.md",
+    },
+  ])
+
+  const surfaced = ["# T", "", "## Current picture", "- Session store is disputed: Redis vs Postgres", "", ...dispute].join("\n")
+  expect(checkCurrentPicture([page("concepts/a.md", surfaced)], LIMITS)).toEqual([])
+})
+
+test("checkCurrentPicture: Outdated breadcrumbs, fenced examples and a dispute inside the section need no extra line", () => {
+  const top = ["# T", "", "## Current picture", "- TTL is 15 minutes", ""]
+  const outdated = [...top, "## Details", "> **Status: Outdated** (2026-10-06) — was 5; now 15"].join("\n")
+  const fenced = [...top, "## Details", "```markdown", "> **Status: Disputed** — example", "```"].join("\n")
+  const inside = ["# T", "", "## Current picture", "- TTL", "  > **Status: Disputed** — conflicts with [[concepts/x]]: 5 vs 15", "", "## Details", "x"].join("\n")
+  for (const content of [outdated, fenced, inside]) {
+    expect(checkCurrentPicture([page("concepts/a.md", content)], LIMITS)).toEqual([])
+  }
+})
+
+test("checkCurrentPicture: pages without the section, and generated files, are never checked", () => {
+  const long = ["# T", "", "## Details", "> **Status: Disputed** — conflicts with [[concepts/x]]", ...Array(10).fill("line")].join("\n")
+  const picture = ["## Current picture", "- 1", "- 2", "- 3", "- 4", "- 5"].join("\n")
+  expect(
+    checkCurrentPicture(
+      [
+        page("concepts/a.md", long),
+        page("summaries/s.md", picture),
+        page("log/dev.md", picture),
+        page("concepts/_moc.md", picture),
+        page("index.md", picture),
+      ],
+      LIMITS,
+    ),
+  ).toEqual([])
+})
+
+// ─── schema template version ──────────────────────────────
+
+import { parseSchemaVersion, checkSchemaVersion } from "./lint"
+
+const schemaAt = (version: number | null) =>
+  ["# Demo Knowledge Base — Schema", "", ...(version === null ? [] : [`> kb-wiki schema template v${version} — upgrade with Migrate.`, ""]), "This file defines the conventions."].join("\n")
+
+test("parseSchemaVersion: reads the marker, and an unmarked or absent schema has no version", () => {
+  expect(parseSchemaVersion(schemaAt(1))).toBe(1)
+  expect(parseSchemaVersion(schemaAt(12))).toBe(12)
+  expect(parseSchemaVersion("KB-Wiki Schema Template V3")).toBe(3)
+  expect(parseSchemaVersion(schemaAt(null))).toBeNull()
+  expect(parseSchemaVersion("")).toBeNull()
+  expect(parseSchemaVersion(null)).toBeNull()
+})
+
+test("checkSchemaVersion: a project schema behind the installed template is a warning that names Migrate", () => {
+  const unversioned = checkSchemaVersion(schemaAt(null), schemaAt(2))
+  expect(unversioned).toHaveLength(1)
+  expect(unversioned[0]).toMatchObject({ severity: "warning", category: "schema-version", file: "schema.md" })
+  expect(unversioned[0].message).toContain("predates template versioning")
+  expect(unversioned[0].message).toContain("ships template v2")
+  expect(unversioned[0].message).toContain("run Migrate")
+
+  const older = checkSchemaVersion(schemaAt(1), schemaAt(3))
+  expect(older).toHaveLength(1)
+  expect(older[0].severity).toBe("warning")
+  expect(older[0].message).toContain("is on template v1")
+  expect(older[0].message).toContain("ships template v3")
+})
+
+test("checkSchemaVersion: a schema newer than the installed skill is info pointing at the skill, not at Migrate", () => {
+  // A teammate upgraded the project with a newer skill. Running Migrate from the older
+  // one would roll the schema back.
+  const issues = checkSchemaVersion(schemaAt(3), schemaAt(2))
+  expect(issues).toHaveLength(1)
+  expect(issues[0].severity).toBe("info")
+  expect(issues[0].message).toContain("update the installed kb-wiki skill")
+  expect(issues[0].message).not.toContain("Migrate")
+})
+
+test("checkSchemaVersion: nothing to compare means nothing to report", () => {
+  expect(checkSchemaVersion(schemaAt(2), schemaAt(2))).toEqual([])
+  // No kb/schema.md: there is no schema to call stale.
+  expect(checkSchemaVersion(null, schemaAt(2))).toEqual([])
+  // A skill copy without assets/, or a template that carries no marker.
+  expect(checkSchemaVersion(schemaAt(null), null)).toEqual([])
+  expect(checkSchemaVersion(schemaAt(1), schemaAt(null))).toEqual([])
+})
+
+// ─── deep analysis: absence claims ────────────────────────
+
+test("deep analysis asks for unscoped absence claims and keeps the category", () => {
+  const prompt = buildDeepPrompt([])
+  expect(prompt).toContain("(category: absence)")
+  expect(prompt).toMatch(/does not exist|not supported/)
+  expect(findingsToIssues([{ severity: "info", category: "absence", message: "concepts/a.md says X is unsupported, no scope" }])).toEqual([
+    { severity: "info", category: "absence", message: "concepts/a.md says X is unsupported, no scope" },
+  ])
+})
+
+test("the schema template ships with a version line, on line 3 under the title", async () => {
+  // Lint compares a project's kb/schema.md against this file. A template that lost its
+  // marker would silence schema-version for every project, with nothing to say so.
+  const template = await readFile(join(import.meta.dir, "../assets/schema.md"), "utf8")
+  const lines = template.split("\n")
+  expect(lines[0]).toMatch(/^# .+ Knowledge Base — Schema$/) // map.ts reads the title from line 1
+  expect(lines[2]).toMatch(/^> kb-wiki schema template v\d+ /)
+  expect(parseSchemaVersion(template)).toBeGreaterThan(0)
+  // A project schema copied from it today is current.
+  expect(checkSchemaVersion(template.replace("{{PROJECT_NAME}}", "Demo"), template)).toEqual([])
 })
