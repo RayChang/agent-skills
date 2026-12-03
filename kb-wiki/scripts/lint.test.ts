@@ -1031,3 +1031,15 @@ test("deep analysis asks for unscoped absence claims and keeps the category", ()
     { severity: "info", category: "absence", message: "concepts/a.md says X is unsupported, no scope" },
   ])
 })
+
+test("the schema template ships with a version line, on line 3 under the title", async () => {
+  // Lint compares a project's kb/schema.md against this file. A template that lost its
+  // marker would silence schema-version for every project, with nothing to say so.
+  const template = await readFile(join(import.meta.dir, "../assets/schema.md"), "utf8")
+  const lines = template.split("\n")
+  expect(lines[0]).toMatch(/^# .+ Knowledge Base — Schema$/) // map.ts reads the title from line 1
+  expect(lines[2]).toMatch(/^> kb-wiki schema template v\d+ /)
+  expect(parseSchemaVersion(template)).toBeGreaterThan(0)
+  // A project schema copied from it today is current.
+  expect(checkSchemaVersion(template.replace("{{PROJECT_NAME}}", "Demo"), template)).toEqual([])
+})
