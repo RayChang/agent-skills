@@ -97,20 +97,28 @@ Skills 可透過兩種方式觸發：
 | `init` | 初始化 KB，建立目錄結構與 schema |
 | `ingest` | 處理新的來源文件：更新 wiki 頁面 + 寫入逐源摘要（`summaries/`，ingest 帳本） |
 | `query` | 以 wiki 內容回答問題（事實／推論分開標示），答案歸檔回 wiki |
-| `lint` | 健康檢查：斷鏈、孤立頁面、矛盾內容、未編譯來源、**prompt-injection 標記掃描**（raw 與 wiki 皆掃，列為 human-review）；另有不花 token 的衛生檢查：頁面過長、索引過大、標籤近似重複、raw 來源在 ingest 後被改動（`sha256`）、Status 區塊缺日期或說明、放太久的 seedling；報告自動保留最近 3 份 |
+| `lint` | 健康檢查：斷鏈、孤立頁面、矛盾內容、未編譯來源、**prompt-injection 標記掃描**與**機密掃描**（raw 與 wiki 皆掃，列為 human-review；機密只顯示行號，不印出內容）；另有不花 token 的衛生檢查：頁面過長且開頭沒有 Current picture、索引過大、標籤近似重複、別名被兩頁認領、raw 來源在 ingest 後被改動（`sha256`）、Status 區塊缺日期或說明、放太久的 seedling、尚未解答的 Open Questions、`kb/schema.md` 比已安裝 skill 的模板舊（`schema-version`）；報告自動保留最近 3 份 |
 | `map` | 重建 index、MOC 及交叉連結 |
-| `verify` | 對照實際 codebase 檢查 wiki 是否漂移（drift audit） |
+| `verify` | 對照 wiki 以外的事實檢查頁面：預設對照實際 codebase（drift audit），也可對照 `kb/raw/sources/` 的原始檔（`sources`） |
 | `capture` | 在里程碑結束後萃取設計決策與教訓 |
 | `migrate` | 將舊版 KB 升級到現行 schema（schema 重建保留客製、回填摘要帳本、補 overview） |
 
-> 💡 **`verify` ≠ `lint`**：`lint` 檢查 wiki 的*內部*健康（斷鏈、孤立、矛盾）；`verify` 檢查*外部*校準——頁面是否仍與它描述的程式碼一致。Forward-design（尚未實作的設計）頁面不算漂移，只有頁面宣稱的「現況」才會被檢查；修正後一律以獨立 pass 重新驗證。
+> 💡 **`verify` ≠ `lint`**：`lint` 檢查 wiki 的*內部*健康（斷鏈、孤立、矛盾）；`verify` 檢查*外部*校準——頁面是否仍與它描述的程式碼、或它引用的原始檔一致。Forward-design（尚未實作的設計）頁面不算漂移，只有頁面宣稱的「現況」才會被檢查；修正後會對照來源再檢查一次。`sources` 會把原始檔整份重讀，範圍大時先報告份數與大小，等你確認才開始。
+
+#### 📝 頁面上的選用標記
+
+- **`aliases`**（frontmatter）：頁面的其他名稱——縮寫、舊名、中英對照、代號。`ingest` 會先比對它，避免同一個東西建出兩頁。
+- **`## Open Questions`**：還沒答案的問題就地記在相關頁面，寫成 `- **Open** (日期) 問題 — needs: …`；有答案後改成 `- **Resolved** (日期) 問題 — [[頁面]]`。
+- **`## Current picture`**：超過 400 行的頁面可以不拆頁，改在最上面放 30 行內的現況摘要。
+
+三者皆為選用，沒用到的 KB 不會多出任何 lint 結果。格式見 skill 內的 `references/schema.md`。
 
 #### ⚙️ 腳本直跑（lint / map）
 
 `lint` 與 `map` 附確定性腳本（建議用 [Bun](https://bun.sh)；也可用 Node ≥ 22.6：`node --experimental-strip-types <script>`，23.6+ 免旗標），agent 會直接執行、不燒 LLM token。`<skill-dir>` 是 skill 的安裝目錄（skill 載入時顯示的 "Base directory"，依部署方式為 `.claude/skills/kb-wiki`、`.agents/skills/kb-wiki` 等）。一律從**專案根目錄**執行：
 
 ```bash
-bun "<skill-dir>/scripts/lint.ts"                   # 結構檢查 + injection 標記掃描
+bun "<skill-dir>/scripts/lint.ts"                   # 結構檢查 + injection 與機密掃描
 bun "<skill-dir>/scripts/lint.ts" --deep            # + LLM 內容分析（矛盾、過期、缺頁）
 bun "<skill-dir>/scripts/map.ts"                    # 重建 index + MOC（保留人工調整的一行摘要）
 bun "<skill-dir>/scripts/map.ts" --deep             # + LLM 交叉連結探索
@@ -133,6 +141,7 @@ bun "<skill-dir>/scripts/map.ts" --regen-summaries  # 重新從頁面內文萃�
 | `KB_LINT_MODEL` | `lint --deep` 使用的模型（矛盾／過期推理，較吃判斷力） | `claude-opus-5-5` |
 | `KB_MAX_TOKENS` | `--deep` 回應上限（正整數，非法值退回預設；串流請求，觸頂會直接報錯而非靜默截斷） | `32000` |
 | `KB_EFFORT` | `--deep` 的推理深度（`low`/`medium`/`high`/`xhigh`/`max`） | `high` |
+| `KB_CURRENT_PICTURE_MAX_LINES` | `## Current picture` 區塊的非空行上限（其餘 lint 門檻見 `references/schema.md` → Lint Categories） | `30` |
 
 #### 🔐 信任邊界與安全
 
@@ -142,6 +151,8 @@ KB 會錄入**未受信任**的來源並執行 shell 指令，因此每個操作
 - **入 shell 前先消毒**：分類名稱等任何由專案檔案／使用者輸入衍生的值，必須先通過 `^[a-z][a-z0-9-]*$` allowlist 才能進入 Bash 指令（防 `init` 的命令注入）
 - **不靜默傳播**：歸檔回 wiki 的內容保留 citation 與 `origin`；單一外部來源支撐的主張維持 `seedling`，不會被洗成無引用的「事實」（防 query→map 回饋迴圈污染）
 - **可疑即隔離**：`lint` 掃描 prompt-injection／外洩標記（instruction-override、角色重指派、`curl … | sh`、索取機密），列為 human-review，絕不自動處理
+- **機密只寫名稱，不抄內容**：來源、程式碼或設定裡的 API key、token、密碼，在 wiki 中只以名稱出現（例如 `STRIPE_SECRET_KEY`）。`lint` 掃描常見憑證格式（`secret`），報告只顯示行號。這是絆線而非保證：沒有固定格式的密碼掃不到
+- **「沒有」要寫範圍**：「不支援 X」「X 不存在」必須寫成查了哪裡、何時查的；查詢時 KB 沒有答案就直說「KB 裡沒有」，並指出該去哪裡找
 
 #### 📥 安裝
 
@@ -154,6 +165,14 @@ npx skills add RayChang/agent-skills@kb-wiki
 ```bash
 bunx skills add https://github.com/raychang/agent-skills --skill kb-wiki
 ```
+
+更新後，在每個已有 KB 的專案做三件事：
+
+1. 跑一次 `lint`。出現 `schema-version` 代表專案的 `kb/schema.md` 比新模板舊。
+2. 跑 `/kb-wiki migrate` 重建 schema。它會保留專案的客製內容，並回報保留了什麼。
+3. 處理 `secret` 結果。真的憑證要輪替，因為從頁面刪掉後它仍在 git 歷史裡。
+
+既有頁面不需要改寫或回填。團隊成員暫時使用不同版本的 skill 也不會互相報錯：舊版腳本會忽略新欄位與新區塊。
 
 #### 🎬 首次使用（init）
 
