@@ -970,3 +970,53 @@ test("checkCurrentPicture: pages without the section, and generated files, are n
     ),
   ).toEqual([])
 })
+
+// ─── schema template version ──────────────────────────────
+
+import { parseSchemaVersion, checkSchemaVersion } from "./lint"
+
+const schemaAt = (version: number | null) =>
+  ["# Demo Knowledge Base — Schema", "", ...(version === null ? [] : [`> kb-wiki schema template v${version} — upgrade with Migrate.`, ""]), "This file defines the conventions."].join("\n")
+
+test("parseSchemaVersion: reads the marker, and an unmarked or absent schema has no version", () => {
+  expect(parseSchemaVersion(schemaAt(1))).toBe(1)
+  expect(parseSchemaVersion(schemaAt(12))).toBe(12)
+  expect(parseSchemaVersion("KB-Wiki Schema Template V3")).toBe(3)
+  expect(parseSchemaVersion(schemaAt(null))).toBeNull()
+  expect(parseSchemaVersion("")).toBeNull()
+  expect(parseSchemaVersion(null)).toBeNull()
+})
+
+test("checkSchemaVersion: a project schema behind the installed template is a warning that names Migrate", () => {
+  const unversioned = checkSchemaVersion(schemaAt(null), schemaAt(2))
+  expect(unversioned).toHaveLength(1)
+  expect(unversioned[0]).toMatchObject({ severity: "warning", category: "schema-version", file: "schema.md" })
+  expect(unversioned[0].message).toContain("predates template versioning")
+  expect(unversioned[0].message).toContain("ships template v2")
+  expect(unversioned[0].message).toContain("run Migrate")
+
+  const older = checkSchemaVersion(schemaAt(1), schemaAt(3))
+  expect(older).toHaveLength(1)
+  expect(older[0].severity).toBe("warning")
+  expect(older[0].message).toContain("is on template v1")
+  expect(older[0].message).toContain("ships template v3")
+})
+
+test("checkSchemaVersion: a schema newer than the installed skill is info pointing at the skill, not at Migrate", () => {
+  // A teammate upgraded the project with a newer skill. Running Migrate from the older
+  // one would roll the schema back.
+  const issues = checkSchemaVersion(schemaAt(3), schemaAt(2))
+  expect(issues).toHaveLength(1)
+  expect(issues[0].severity).toBe("info")
+  expect(issues[0].message).toContain("update the installed kb-wiki skill")
+  expect(issues[0].message).not.toContain("Migrate")
+})
+
+test("checkSchemaVersion: nothing to compare means nothing to report", () => {
+  expect(checkSchemaVersion(schemaAt(2), schemaAt(2))).toEqual([])
+  // No kb/schema.md: there is no schema to call stale.
+  expect(checkSchemaVersion(null, schemaAt(2))).toEqual([])
+  // A skill copy without assets/, or a template that carries no marker.
+  expect(checkSchemaVersion(schemaAt(null), null)).toEqual([])
+  expect(checkSchemaVersion(schemaAt(1), schemaAt(null))).toEqual([])
+})

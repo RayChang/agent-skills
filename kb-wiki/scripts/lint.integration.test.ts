@@ -255,3 +255,87 @@ test("lint reports a credential in a wiki page without writing it into stdout or
     await rm(d, { recursive: true, force: true })
   }
 })
+
+// ─── Schema-version wiring: the template is read from the skill's own assets/ ──
+
+const versionedSchema = (version: number | null) =>
+  `# Demo Knowledge Base — Schema\n\n${version === null ? "" : `> kb-wiki schema template v${version} — upgrade with Migrate.\n\n`}This file defines the conventions.\n`
+
+/** Run lint from a throwaway skill copy whose assets/schema.md is `template` (null = no assets/). */
+async function runWithTemplate(projectDir: string, template: string | null) {
+  const skillDir = await mkdtemp(join(tmpdir(), "kbskill-"))
+  try {
+    await cp(dirname(lintPath), join(skillDir, "scripts"), { recursive: true })
+    if (template !== null) {
+      await mkdir(join(skillDir, "assets"), { recursive: true })
+      await writeFile(join(skillDir, "assets/schema.md"), template)
+    }
+    return await run(join(skillDir, "scripts", "lint.ts"), projectDir)
+  } finally {
+    await rm(skillDir, { recursive: true, force: true })
+  }
+}
+
+test("lint reports a project schema older than the installed skill's template, and only then", async () => {
+  const d = await mkdtemp(join(tmpdir(), "kblint-"))
+  try {
+    await seedMinimalKb(d)
+    await writeFile(join(d, "kb/schema.md"), versionedSchema(null))
+
+    const stale = await runWithTemplate(d, versionedSchema(2))
+    expect(stale.exitCode).toBe(0) // a nudge, not a failure
+    expect(stale.stdout).toContain("## schema-version")
+    expect(stale.stdout).toContain("predates template versioning")
+
+    await writeFile(join(d, "kb/schema.md"), versionedSchema(2))
+    const current = await runWithTemplate(d, versionedSchema(2))
+    expect(current.exitCode).toBe(0)
+    expect(current.stdout).not.toContain("schema-version")
+
+    // A skill copy with no assets/ has no template to compare against.
+    await writeFile(join(d, "kb/schema.md"), versionedSchema(null))
+    const noTemplate = await runWithTemplate(d, null)
+    expect(noTemplate.exitCode).toBe(0)
+    expect(noTemplate.stdout).not.toContain("schema-version")
+  } finally {
+    await rm(d, { recursive: true, force: true })
+  }
+})
+
+// ─── Back-compat: a KB written before these checks existed ──────────────────
+
+test("a legacy KB that uses none of the new fields gets none of the new findings", async () => {
+  // The contract every optional field in this skill follows: absent means skipped.
+  // No kb/schema.md here, so there is no schema for schema-version to call stale.
+  const d = await mkdtemp(join(tmpdir(), "kblint-"))
+  try {
+    await mkdir(join(d, "kb/wiki/concepts"), { recursive: true })
+    await mkdir(join(d, "kb/wiki/lessons"), { recursive: true })
+    await mkdir(join(d, "kb/wiki/summaries"), { recursive: true })
+    await mkdir(join(d, "kb/raw/sources"), { recursive: true })
+    const legacyPage = (title: string, body: string) =>
+      `---\ntitle: ${title}\ncategory: concepts\ntags: [auth]\nstatus: developing\nsources: [notes.md]\ncreated: 2026-01-10\nupdated: 2026-02-01\n---\n\n# ${title}\n\n${body}\n\n## See Also\n- [[concepts/auth]]\n- [[lessons/auth]]\n`
+    await writeFile(
+      join(d, "kb/wiki/concepts/auth.md"),
+      legacyPage("Auth", "Sessions use a signed cookie → raw/sources/notes.md. Set the API key in the environment.\n\n- **Open** questions about rotation remain.\n- [ ] a task list item"),
+    )
+    // Same title in another category: common, and never a finding.
+    await writeFile(join(d, "kb/wiki/lessons/auth.md"), legacyPage("Auth", "Rotate the signing key yearly."))
+    await writeFile(
+      join(d, "kb/wiki/summaries/notes.md"),
+      "---\nsource: notes.md\ningested: 2026-01-10\ntags: [auth]\n---\n\n# Notes — Summary\n\n- Sessions use a signed cookie\n\n## Key Terms\n- cookie — a signed session token\n\n## Pages Touched\n- [[concepts/auth]]\n",
+    )
+    await writeFile(join(d, "kb/wiki/index.md"), "# Demo Wiki — Index\n\n## Concepts (1)\n- [[concepts/auth]] — how sessions work\n")
+    await writeFile(join(d, "kb/wiki/log.md"), "# Wiki — Log\n\n---\n\n## [2026-01-10] ingest | Processed 1 source(s)\n- Sources: notes.md\n")
+    await writeFile(join(d, "kb/raw/sources/notes.md"), "Sessions use a signed cookie. See https://example.com/docs for the token format.\n")
+
+    const { exitCode, stdout } = await run(lintPath, d)
+    expect(exitCode).toBe(0)
+    expect(stdout).toContain("Wiki Health Check Report")
+    for (const category of ["secret", "open-question", "alias", "current-picture", "schema-version"]) {
+      expect(stdout).not.toContain(`## ${category}`)
+    }
+  } finally {
+    await rm(d, { recursive: true, force: true })
+  }
+})

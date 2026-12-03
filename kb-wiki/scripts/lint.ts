@@ -9,7 +9,8 @@
  *   bun ~/.claude/skills/kb-wiki/scripts/lint.ts --deep   # Include LLM content analysis
  */
 
-import { resolve } from "node:path"
+import { resolve, dirname } from "node:path"
+import { fileURLToPath } from "node:url"
 import { existsSync } from "node:fs"
 import { readdir, rm } from "node:fs/promises"
 import { config, discoverCategories } from "./lib/config.ts"
@@ -857,6 +858,58 @@ export function checkSeedlingAge(
   return issues
 }
 
+// ─── Schema template version ──────────────────────────────
+
+const SCHEMA_VERSION = /kb-wiki schema template v(\d+)/i
+
+/** Version N from the template's `> kb-wiki schema template vN` line; null when unmarked or absent. */
+export function parseSchemaVersion(text: string | null): number | null {
+  const m = text?.match(SCHEMA_VERSION)
+  return m ? Number(m[1]) : null
+}
+
+/**
+ * kb/schema.md is a per-project copy of the skill's template, and it governs the project
+ * until Migrate rebuilds it — so a rule added to the skill reaches nobody whose schema
+ * predates it, and nothing said so. `template` is the installed skill's own
+ * assets/schema.md: comparing against the shipped file, not a constant, keeps one source
+ * of truth for the version.
+ *
+ * Silent whenever there is nothing to compare: no project schema, no readable template
+ * (a script copy without assets/), or a template that carries no marker.
+ */
+export function checkSchemaVersion(project: string | null, template: string | null): LintIssue[] {
+  const shipped = parseSchemaVersion(template)
+  if (project === null || shipped === null) return []
+  const current = parseSchemaVersion(project)
+  if (current === shipped) return []
+
+  const upgrade = `run Migrate to upgrade it (the schema is human-owned: Migrate reports what it preserves)`
+  if (current === null) {
+    return [{
+      severity: "warning",
+      category: "schema-version",
+      message: `kb/schema.md predates template versioning; the installed kb-wiki skill ships template v${shipped} — ${upgrade}`,
+      file: "schema.md",
+    }]
+  }
+  if (current < shipped) {
+    return [{
+      severity: "warning",
+      category: "schema-version",
+      message: `kb/schema.md is on template v${current}; the installed kb-wiki skill ships template v${shipped} — ${upgrade}`,
+      file: "schema.md",
+    }]
+  }
+  // Rebuilding from an older template would roll the schema back.
+  return [{
+    severity: "info",
+    category: "schema-version",
+    message: `kb/schema.md is on template v${current}, newer than the installed kb-wiki skill's v${shipped} — update the installed kb-wiki skill`,
+    file: "schema.md",
+  }]
+}
+
 // ─── Open questions (gaps marked in place) ────────────────
 
 const OPEN_QUESTION = /^\s*[-*]\s+\*\*(Open|Resolved)\*\*(.*)$/i
@@ -1127,6 +1180,9 @@ async function main() {
   const recorded = recordedSources(pages, rawFiles)
   const rawHashes = await hashRawSources(recorded.flatMap((r) => r.candidates))
   const schema = existsSync(config.kb.schema) ? await readText(config.kb.schema) : null
+  // The template this skill would install, read from its own location — never the cwd.
+  const templatePath = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/schema.md")
+  const template = existsSync(templatePath) ? await readText(templatePath) : null
   console.log(`Scanning ${pages.length} wiki pages, ${rawFiles.length} raw sources...\n`)
 
   const allIssues: LintIssue[] = [
@@ -1146,6 +1202,7 @@ async function main() {
     ...checkStatusBlocks(pages),
     ...checkSeedlingAge(pages),
     ...checkOpenQuestions(pages),
+    ...checkSchemaVersion(schema, template),
   ]
 
   let totalTokens = 0
