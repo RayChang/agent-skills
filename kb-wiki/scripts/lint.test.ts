@@ -1020,3 +1020,14 @@ test("checkSchemaVersion: nothing to compare means nothing to report", () => {
   expect(checkSchemaVersion(schemaAt(null), null)).toEqual([])
   expect(checkSchemaVersion(schemaAt(1), schemaAt(null))).toEqual([])
 })
+
+// ─── deep analysis: absence claims ────────────────────────
+
+test("deep analysis asks for unscoped absence claims and keeps the category", () => {
+  const prompt = buildDeepPrompt([])
+  expect(prompt).toContain("(category: absence)")
+  expect(prompt).toMatch(/does not exist|not supported/)
+  expect(findingsToIssues([{ severity: "info", category: "absence", message: "concepts/a.md says X is unsupported, no scope" }])).toEqual([
+    { severity: "info", category: "absence", message: "concepts/a.md says X is unsupported, no scope" },
+  ])
+})
