@@ -802,3 +802,79 @@ test("checkOpenQuestions: a KB that never used the section reports nothing", () 
   expect(checkOpenQuestions([page("concepts/a.md", "# T\n\n- [ ] a task list\n- **Open** bold bullet\n")])).toEqual([])
   expect(checkOpenQuestions([page("concepts/a.md", "## Open Questions\n\nNone yet.\n")])).toEqual([])
 })
+
+// ─── aliases ──────────────────────────────────────────────
+
+import { checkAliases } from "./lint"
+
+const titled = (title: string, fields = "") => `---\ntitle: ${title}\ncategory: concepts\ntags: [a]\n${fields}\n---\n\n# ${title}\n`
+
+test("checkAliases: one alias claimed by two pages is a single warning naming both", () => {
+  const issues = checkAliases([
+    page("concepts/deploy-tokens.md", titled("Deploy Tokens", `aliases: [DTS, "Deploy Token Service"]`)),
+    page("integrations/dts-gateway.md", titled("Gateway", "aliases:\n  - dts\n  - deploy_token-service")),
+    page("concepts/other.md", titled("Other", "aliases: [unrelated]")),
+  ])
+  expect(issues.map((i) => [i.severity, i.category])).toEqual([
+    ["warning", "alias"],
+    ["warning", "alias"],
+  ])
+  // Case and separators are spelling, not identity — same rule as near-duplicate tags.
+  expect(issues[0].message).toBe(
+    `Alias "DTS" is claimed by concepts/deploy-tokens.md, integrations/dts-gateway.md — one name belongs to one page: decide which page it names, or merge them`,
+  )
+  expect(issues[1].message).toContain(`Alias "Deploy Token Service" is claimed by`)
+})
+
+test("checkAliases: an alias that is another page's title or file name is a warning on the aliasing page", () => {
+  const issues = checkAliases([
+    page("concepts/auth.md", titled("Authentication", `aliases: [Session Store, webhooks]`)),
+    page("concepts/sessions.md", titled("Session Store")),
+    page("integrations/webhooks.md", titled("Inbound Events")),
+  ])
+  expect(issues.map((i) => [i.file, i.message])).toEqual([
+    [
+      "concepts/auth.md",
+      `Alias "Session Store" is the title of concepts/sessions.md — one name belongs to one page: drop the alias, or merge the pages`,
+    ],
+    [
+      "concepts/auth.md",
+      `Alias "webhooks" is the file name of integrations/webhooks.md — one name belongs to one page: drop the alias, or merge the pages`,
+    ],
+  ])
+})
+
+test("checkAliases: a KB with no aliases reports nothing, even with duplicate titles", () => {
+  // Back-compat: every KB written before the field existed. Two pages sharing a title
+  // in different categories is common and was never a finding.
+  expect(
+    checkAliases([
+      page("concepts/auth.md", titled("Auth")),
+      page("lessons/auth.md", titled("Auth")),
+      page("concepts/plain.md", "# No frontmatter at all\n"),
+    ]),
+  ).toEqual([])
+})
+
+test("checkAliases: a page's own title, a repeated alias, and an empty list are not collisions", () => {
+  expect(
+    checkAliases([
+      page("concepts/auth.md", titled("Auth", "aliases: [auth, AUTH, Authn, authn]")),
+      page("concepts/b.md", titled("B", "aliases: []")),
+    ]),
+  ).toEqual([])
+})
+
+test("checkAliases: only content pages claim names", () => {
+  const claim = "---\naliases: [DTS]\n---\n"
+  expect(
+    checkAliases([
+      page("concepts/deploy-tokens.md", titled("Deploy Tokens", "aliases: [DTS]")),
+      page("summaries/dts.md", claim),
+      page("log/dev.md", claim),
+      page("concepts/_moc.md", claim),
+      page("index.md", claim),
+      page("lint-report-2026-12-03.md", claim),
+    ]),
+  ).toEqual([])
+})

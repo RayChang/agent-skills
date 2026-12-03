@@ -31,6 +31,7 @@ import {
   frontmatterOf,
   fmValue,
   parseTags,
+  parseAliases,
   indexStats,
   type RawHash,
 } from "./lib/kb.ts"
@@ -554,6 +555,71 @@ export function checkTags(pages: Page[], vocabulary: Set<string>): LintIssue[] {
   return issues
 }
 
+/**
+ * A name a reader might search for belongs to exactly one page. `aliases:` records the
+ * other names of a page (abbreviation, former name, translation, code name) so Ingest's
+ * duplicate check can find them; two pages claiming the same one means the next source
+ * that uses it will be filed on whichever page the agent happens to open.
+ *
+ * Fires only where a page declares an alias. Two pages that merely share a title are
+ * not compared — common across categories, and never a finding before the field existed.
+ */
+export function checkAliases(pages: Page[]): LintIssue[] {
+  const issues: LintIssue[] = []
+  const titles = new Map<string, string[]>()
+  const fileNames = new Map<string, string[]>()
+  const claims = new Map<string, { alias: string; files: string[] }>()
+  const declared: Array<{ file: string; alias: string; key: string }> = []
+  const add = (map: Map<string, string[]>, key: string, file: string) => {
+    if (key) map.set(key, [...(map.get(key) ?? []), file])
+  }
+
+  for (const page of pages) {
+    if (isMetaFile(page.relativePath)) continue
+    const file = page.relativePath
+    const fm = frontmatterOf(page.content)
+    const titleKey = spellingKey(fmValue(fm, "title") ?? "")
+    const fileNameKey = spellingKey(file.split("/").pop()!.replace(/\.md$/, ""))
+    add(titles, titleKey, file)
+    add(fileNames, fileNameKey, file)
+    const own = new Set([titleKey, fileNameKey])
+
+    for (const alias of parseAliases(fm)) {
+      const key = spellingKey(alias)
+      // A page restating its own name, or one alias in two spellings, claims nothing new.
+      if (!key || own.has(key)) continue
+      own.add(key)
+      declared.push({ file, alias, key })
+      const claim = claims.get(key) ?? { alias, files: [] }
+      claim.files.push(file)
+      claims.set(key, claim)
+    }
+  }
+
+  for (const { alias, files } of claims.values()) {
+    if (files.length < 2) continue
+    issues.push({
+      severity: "warning",
+      category: "alias",
+      message: `Alias "${alias}" is claimed by ${files.sort().join(", ")} — one name belongs to one page: decide which page it names, or merge them`,
+    })
+  }
+
+  for (const { file, alias, key } of declared) {
+    const titled = titles.get(key)?.find((f) => f !== file)
+    const named = fileNames.get(key)?.find((f) => f !== file)
+    if (!titled && !named) continue
+    issues.push({
+      severity: "warning",
+      category: "alias",
+      message: `Alias "${alias}" is the ${titled ? "title" : "file name"} of ${titled ?? named} — one name belongs to one page: drop the alias, or merge the pages`,
+      file,
+    })
+  }
+
+  return issues
+}
+
 export type RecordedSource = { file: string; source: string; recorded: string; candidates: string[] }
 
 /**
@@ -995,6 +1061,7 @@ async function main() {
     ...checkOversizedPages(pages),
     ...checkIndexSize(pages),
     ...checkTags(pages, parseTagVocabulary(schema)),
+    ...checkAliases(pages),
     ...checkRawDrift(recorded, rawHashes),
     ...checkStatusBlocks(pages),
     ...checkSeedlingAge(pages),
