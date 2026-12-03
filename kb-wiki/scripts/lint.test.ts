@@ -593,3 +593,107 @@ test("the schema template ships with an empty Tag Vocabulary (a fresh KB enforce
   expect(template).toMatch(/^## Tag Vocabulary$/m)
   expect(parseTagVocabulary(template).size).toBe(0)
 })
+
+// ─── secrets ──────────────────────────────────────────────
+
+import { checkSecrets } from "./lint"
+
+// Assembled at runtime on purpose: a credential-shaped literal in this file would be
+// blocked by secret scanners and push protection, and would make this repo flag itself.
+const FAKE = {
+  "private-key": "-----BEGIN " + "RSA PRIVATE KEY-----",
+  "aws-access-key": "AK" + "IA" + "ABCDEFGHIJ012345",
+  "github-token": "gh" + "p_" + "a1B2".repeat(9),
+  "sk-api-key": "sk-" + "ant-" + "api03-" + "x1Y2".repeat(6),
+  "slack-token": "xo" + "xb-" + "1234567890-abcdefghij",
+  "google-api-key": "AI" + "za" + "A1b2C3d4E5".repeat(3) + "F6g7H",
+  "stripe-live-key": "sk" + "_live_" + "a1B2c3D4e5F6g7H8",
+  jwt: ["eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxMjM0NTYifQ", "c2lnbmF0dXJlLWJ5dGVz"].join("."),
+} as const
+const FAKE_URL = "postgres://" + "svc:" + "s3cr3tPassw0rd" + "@db.internal:5432/app"
+
+test("checkSecrets: every well-known credential format is a warning that names its label", () => {
+  for (const [label, value] of Object.entries(FAKE)) {
+    const issues = checkSecrets([page("concepts/deploy.md", `# Deploy\n\nUse ${value} to deploy.\n`)], [])
+    expect(issues).toHaveLength(1)
+    expect(issues[0].category).toBe("secret")
+    expect(issues[0].severity).toBe("warning")
+    expect(issues[0].file).toBe("concepts/deploy.md")
+    expect(issues[0].message).toContain(`Possible ${label} at line 3`)
+  }
+  // The other `sk-` shape: no vendor infix, a long run of letters and digits.
+  expect(checkSecrets([page("concepts/a.md", "key " + "sk-" + "a1B2c3D4".repeat(4))], [])).toHaveLength(1)
+  expect(checkSecrets([page("concepts/a.md", "git" + "hub_pat_" + "A1b2C3d4E5f6G7h8I9j0K1")], [])).toHaveLength(1)
+})
+
+test("checkSecrets: the finding never repeats the credential", () => {
+  // The report is printed, written into kb/wiki/ and committed. Echoing the match would
+  // copy the secret into one more file — the opposite of the rule this check enforces.
+  for (const value of [...Object.values(FAKE), FAKE_URL]) {
+    const [issue] = checkSecrets([page("concepts/a.md", `token: ${value}`)], [])
+    expect(issue.message).not.toContain(value)
+    expect(issue.message).not.toContain(value.slice(0, 8))
+  }
+  const [token] = checkSecrets([page("concepts/a.md", FAKE["github-token"])], [])
+  expect(token.message).toContain("(ghp_…, 40 chars)")
+  // Every other format's first four characters are a public prefix; a bare `sk-` key's are not.
+  const [bare] = checkSecrets([page("concepts/a.md", "sk-" + "Z9y8X7w6".repeat(4))], [])
+  expect(bare.message).toContain("(sk-…, 35 chars)")
+  expect(bare.message).not.toContain("sk-Z")
+  const [url] = checkSecrets([page("concepts/a.md", FAKE_URL)], [])
+  expect(url.message).not.toContain("s3cr3t")
+  expect(url.message).not.toContain("svc")
+})
+
+test("checkSecrets: a URL that carries a password is info, and placeholders are not reported", () => {
+  const [issue] = checkSecrets([page("concepts/db.md", `DATABASE_URL=${FAKE_URL}`)], [])
+  expect(issue.severity).toBe("info")
+  expect(issue.message).toContain("Possible url-credentials at line 1")
+
+  const placeholders = ["<password>", "${DB_PASS}", "$DB_PASS", "****", "xxxxxx", "password", "PASSWORD"]
+    .map((p) => `postgres://user:${p}@localhost:5432/app`)
+    .join("\n")
+  expect(checkSecrets([page("concepts/db.md", placeholders)], [])).toEqual([])
+  // A placeholder earlier in the file must not hide a real one below it.
+  const mixed = checkSecrets([page("concepts/db.md", `${placeholders}\n${FAKE_URL}`)], [])
+  expect(mixed).toHaveLength(1)
+  expect(mixed[0].message).toContain("at line 8")
+})
+
+test("checkSecrets: ordinary prose and look-alike slugs are not credentials", () => {
+  const body = [
+    "Set your API key and token in the environment; never commit a password.",
+    "See sk-learn-compatible-estimators-are-long for the adapter.",
+    "The route is https://example.com/users:list@v2 and mailto:dev@example.com.",
+    "Commit a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0 fixed it.",
+    "-----BEGIN PUBLIC KEY-----",
+  ].join("\n")
+  expect(checkSecrets([page("concepts/a.md", body)], [])).toEqual([])
+})
+
+test("checkSecrets: one finding per label and file, at the first hit", () => {
+  const body = `first ${FAKE["github-token"]}\n\nsecond ${FAKE["github-token"]}\n${FAKE["aws-access-key"]}`
+  const issues = checkSecrets([page("concepts/a.md", body)], [])
+  expect(issues.map((i) => i.message.match(/Possible (\S+) at line (\d+)/)!.slice(1))).toEqual([
+    ["aws-access-key", "4"],
+    ["github-token", "1"],
+  ])
+})
+
+test("checkSecrets: logs, summaries and code fences are scanned; lint reports are not", () => {
+  const token = FAKE["github-token"]
+  const files = (pages: Page[]) => checkSecrets(pages, []).map((i) => i.file)
+  expect(files([page("log/dev.md", `- Key findings: token is ${token}`)])).toEqual(["log/dev.md"])
+  expect(files([page("summaries/runbook.md", `- takeaway: ${token}`)])).toEqual(["summaries/runbook.md"])
+  expect(files([page("concepts/a.md", "```bash\nexport GH=" + token + "\n```")])).toEqual(["concepts/a.md"])
+  expect(files([page("lint-report-2026-12-03.md", token)])).toEqual([])
+})
+
+test("checkSecrets: a raw-source hit is reported against the raw path with its own advice", () => {
+  const [issue] = checkSecrets([], [page("2026/runbook.md", `deploy with ${FAKE["github-token"]}`)])
+  expect(issue.file).toBe("raw/sources/2026/runbook.md")
+  expect(issue.message).toContain("in a raw source")
+  expect(issue.message).toContain("human's call")
+  const [wiki] = checkSecrets([page("concepts/a.md", FAKE["github-token"])], [])
+  expect(wiki.message).not.toContain("in a raw source")
+})

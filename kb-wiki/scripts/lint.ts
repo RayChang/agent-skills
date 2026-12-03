@@ -341,6 +341,78 @@ export function checkInjectionMarkers(
   return issues
 }
 
+// ─── Security: credentials copied into the KB ─────────────
+
+/**
+ * Well-known credential formats only — each has a fixed prefix or frame, so a hit is
+ * rarely prose. A bare `password = …` assignment is deliberately absent: without a
+ * recognisable shape it cannot be told from a placeholder. `show` is how many leading
+ * characters of the match the finding may print (0 = none: the frame or the URL says
+ * nothing a reader needs, and a URL's start is its username).
+ */
+const SECRET_PATTERNS: Array<{ label: string; re: RegExp; show: number; severity?: LintIssue["severity"] }> = [
+  { label: "private-key", re: /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/g, show: 0 },
+  { label: "aws-access-key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, show: 4 },
+  { label: "github-token", re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b/g, show: 4 },
+  // show 3: with no vendor infix the fourth character is already key material.
+  { label: "sk-api-key", re: /\bsk-(?:ant|proj)-[A-Za-z0-9_-]{20,}|\bsk-[A-Za-z0-9]{32,}\b/g, show: 3 },
+  { label: "slack-token", re: /\bxox[abprs]-[A-Za-z0-9-]{10,}/g, show: 4 },
+  { label: "google-api-key", re: /\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g, show: 4 },
+  { label: "stripe-live-key", re: /\b[sr]k_live_[0-9A-Za-z]{16,}\b/g, show: 4 },
+  { label: "jwt", re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, show: 4 },
+  // Group 1 is the password. Docs are full of `user:password@host` examples, hence info.
+  { label: "url-credentials", re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@]+:([^\s:\/@]{3,})@/gi, show: 0, severity: "info" },
+]
+
+/** A password slot that documents the shape of a URL instead of holding a password. */
+const PLACEHOLDER_PASSWORD = /^(?:<[^>]*>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\*+|x+|password)$/i
+
+/**
+ * Scan wiki pages and raw text sources for credentials. The wiki is committed and read
+ * by every agent that opens the project, so a key transcribed from a runbook or a config
+ * file leaks twice. Reported for human review: a published example key matches by
+ * design, and only a human can rotate a real one.
+ *
+ * The finding carries the line number and at most four leading characters — never the
+ * match. The report is itself written into kb/wiki/, so echoing the credential would
+ * copy it into one more committed file.
+ */
+export function checkSecrets(
+  pages: Array<{ relativePath: string; content: string }>,
+  rawSources: Array<{ relativePath: string; content: string }>,
+): LintIssue[] {
+  const issues: LintIssue[] = []
+
+  const scan = (content: string, file: string, raw: boolean) => {
+    for (const { label, re, show, severity } of SECRET_PATTERNS) {
+      // First real hit per label: one finding tells the human to open the file.
+      const hit = [...content.matchAll(re)].find((m) => m[1] === undefined || !PLACEHOLDER_PASSWORD.test(m[1]))
+      if (!hit) continue
+      const line = content.slice(0, hit.index).split("\n").length
+      const preview = show > 0 ? ` (${hit[0].slice(0, show)}…, ${hit[0].length} chars)` : ""
+      issues.push({
+        severity: severity ?? "warning",
+        category: "secret",
+        message:
+          `Possible ${label} at line ${line}${preview}` +
+          (raw
+            ? ` in a raw source — do not copy it into the wiki; raw files are immutable, so replacing the file and rotating the credential is the human's call`
+            : ` — credentials are named, never copied into the wiki; have the human confirm, then remove it and rotate it (it stays in git history)`),
+        file,
+      })
+    }
+  }
+
+  for (const src of rawSources) scan(src.content, `raw/sources/${src.relativePath}`, true)
+  for (const page of pages) {
+    // Reports carry redacted previews only, but a hand-pasted one is still not wiki content.
+    if (/^lint-report-/.test(page.relativePath)) continue
+    scan(page.content, page.relativePath, false)
+  }
+
+  return issues
+}
+
 // ─── Hygiene checks (deterministic, zero tokens) ──────────
 //
 // Each one turns a rule the skill already states into something a script can see:
@@ -832,6 +904,7 @@ async function main() {
     ...(await checkEmptyCategories(pages)),
     ...checkUningestedSources(pages, rawFiles),
     ...checkInjectionMarkers(pages, rawTextSources),
+    ...checkSecrets(pages, rawTextSources),
     ...checkOversizedPages(pages),
     ...checkIndexSize(pages),
     ...checkTags(pages, parseTagVocabulary(schema)),

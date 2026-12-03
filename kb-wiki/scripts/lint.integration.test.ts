@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { mkdtemp, rm, mkdir, writeFile, cp, chmod } from "fs/promises"
+import { mkdtemp, rm, mkdir, writeFile, cp, chmod, readdir } from "fs/promises"
 import { existsSync } from "fs"
 import { tmpdir } from "os"
 import { resolve, join, dirname } from "path"
@@ -219,6 +219,38 @@ test("map preserves hand-written one-liners when index.md was saved with CRLF li
     expect(exitCode).toBe(0)
     const rebuilt = await Bun.file(join(d, "kb/wiki/index.md")).text()
     expect(rebuilt).toContain("- [[concepts/x]] — hand-written line that must survive")
+  } finally {
+    await rm(d, { recursive: true, force: true })
+  }
+})
+
+// ─── Secret scan wiring: the report must not become a second copy of the secret ──
+
+test("lint reports a credential in a wiki page without writing it into stdout or the report file", async () => {
+  const d = await mkdtemp(join(tmpdir(), "kblint-"))
+  // Assembled at runtime so this file holds no credential-shaped literal.
+  const token = "gh" + "p_" + "a1B2".repeat(9)
+  try {
+    await seedMinimalKb(d)
+    await writeFile(
+      join(d, "kb/wiki/concepts/deploy.md"),
+      `---\ntitle: Deploy\ncategory: concepts\ntags: [a]\n---\n\n# Deploy\n\nSee [[concepts/x]]. Authenticate with ${token} before pushing.\n`,
+    )
+    const { exitCode, stdout } = await run(lintPath, d)
+    expect(exitCode).toBe(0) // a warning for human review, not an error
+    expect(stdout).toContain("## secret")
+    expect(stdout).toContain("Possible github-token at line 9")
+    expect(stdout).not.toContain(token)
+
+    const reports = (await readdir(join(d, "kb/wiki"))).filter((n) => n.startsWith("lint-report-"))
+    expect(reports).toHaveLength(1)
+    const report = await Bun.file(join(d, "kb/wiki", reports[0])).text()
+    expect(report).toContain("Possible github-token")
+    expect(report).not.toContain(token)
+    // The run's own log entry is a wiki file too.
+    for (const name of await readdir(join(d, "kb/wiki/log"))) {
+      expect(await Bun.file(join(d, "kb/wiki/log", name)).text()).not.toContain(token)
+    }
   } finally {
     await rm(d, { recursive: true, force: true })
   }
