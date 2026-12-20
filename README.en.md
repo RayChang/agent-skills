@@ -6,7 +6,7 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-RayChang%2Fagent--skills-181717?logo=github)](https://github.com/RayChang/agent-skills)
 [![Claude Code](https://img.shields.io/badge/Claude-Code-D97757?logo=anthropic&logoColor=white)](https://claude.com/claude-code)
-![Skills](https://img.shields.io/badge/skills-7-blue)
+![Skills](https://img.shields.io/badge/skills-8-blue)
 ![Docs](https://img.shields.io/badge/docs-English-green)
 
 [繁體中文](./README.md) · **English**
@@ -26,6 +26,7 @@
 | [🔌 `mcp-agent`](#-mcp-agent) | Wrap a single MCP server as a project-scoped subagent (token/permission isolation) | `/mcp-agent` |
 | [📮 `dispatch`](#-dispatch) | Hand an approved implementation plan to model-tiered subagents (Claude Code / Codex / Copilot) | `/dispatch` |
 | [🕸️ `scrapling-agent`](#-scrapling-agent) | Read-only website extraction with evidence | Explicit setup, then use |
+| [📹 `video-frames`](#-video-frames) | Extract video frames with ffmpeg and analyze animations and transitions | Natural language |
 
 ---
 
@@ -55,6 +56,7 @@ Describe what you need; Claude picks the right skill based on its description:
 | "Scaffold this project's harness" | 🧱 `harness-init` |
 | "Wrap the Figma MCP server as an agent" | 🔌 `mcp-agent` |
 | "Dispatch this plan" | 📮 `dispatch` |
+| "Analyze the transition in this video" | 📹 `video-frames` |
 
 ### 2️⃣ Slash command triggering
 
@@ -422,3 +424,28 @@ Setup installs a user-level runtime and browsers; use `--no-browser` for HTTP-on
 All three use Claude Code authentication and the Sonnet model. Normal extraction does not install dependencies; review returned evidence. See the [skill](./scrapling-agent/SKILL.md) for updates and safe rollback.
 
 See the [Scrapling research report](./docs/research/scrapling-agents.md) for the evidence, completed validation and remaining measurement limits.
+
+---
+
+### 📹 `video-frames`
+
+Models cannot read video files directly. This skill uses ffmpeg to turn a video into a bounded set of frame images, reads them in order, and writes a timeline of how the motion works: direction, timing, easing, stagger.
+
+#### Highlights
+
+- **Sampling density follows duration**: 12 fps up to 2s, 8 fps for 2–5s, about 40 frames total for longer clips; past 15s it surveys first, then re-extracts the key segment at a higher rate
+- **At most 48 frames per pass**, long edge scaled to 768 to keep image-token cost down
+- **Every frame maps back to a timestamp**, and the analysis cites seconds; when adjacent frames do not differ it reports no motion instead of guessing
+- **Frames go to a scratch directory**, never into the project
+
+#### 📥 Install
+
+Requires `ffmpeg` and `ffprobe` (macOS: `brew install ffmpeg`; Ubuntu/Debian: `sudo apt install ffmpeg`).
+
+```bash
+npx skills add RayChang/agent-skills@video-frames
+```
+
+#### 🎬 Usage
+
+Give the Agent a video file path and say "analyze this video", "how does this animation move" or "look at this transition". Supports mp4, mov, webm, gif, mkv and avi.

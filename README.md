@@ -7,7 +7,7 @@
 [![GitHub](https://img.shields.io/badge/GitHub-RayChang%2Fagent--skills-181717?logo=github)](https://github.com/RayChang/agent-skills)
 [![Claude Code](https://img.shields.io/badge/Claude-Code-D97757?logo=anthropic&logoColor=white)](https://claude.com/claude-code)
 [![Gemini CLI](https://img.shields.io/badge/Gemini-CLI-4285F4?logo=google-gemini&logoColor=white)](https://github.com/google/gemini-cli)
-![Skills](https://img.shields.io/badge/skills-7-blue)
+![Skills](https://img.shields.io/badge/skills-8-blue)
 ![Docs](https://img.shields.io/badge/docs-繁體中文-green)
 
 **繁體中文** · [English](./README.en.md)
@@ -27,6 +27,7 @@
 | [🔌 `mcp-agent`](#-mcp-agent) | 把單一 MCP server 封裝成專案級 subagent（token／權限隔離） | `/mcp-agent` |
 | [📮 `dispatch`](#-dispatch) | 依模型層級把已核准的實作計劃派給 subagent（Claude Code／Codex／Copilot 通用） | `/dispatch` |
 | [🕸️ `scrapling-agent`](#-scrapling-agent) | 網站唯讀擷取與來源證據 | 明確設定後使用 |
+| [📹 `video-frames`](#-video-frames) | 用 ffmpeg 把影片拆成逐格影格，分析動畫與轉場 | 自然語言 |
 
 ---
 
@@ -56,6 +57,7 @@ Skills 可透過兩種方式觸發：
 | 「幫這個專案建立 harness 骨架」 | 🧱 `harness-init` |
 | 「把 Figma MCP 包成一個 agent」 | 🔌 `mcp-agent` |
 | 「依這份計劃派工」 | 📮 `dispatch` |
+| 「分析這個影片的轉場動畫」 | 📹 `video-frames` |
 
 ### 2️⃣ Slash command 觸發
 
@@ -399,3 +401,28 @@ python3 "<skill-dir>/scripts/install.py"
 三者均使用 Claude Code 的驗證與 Sonnet 模型。一般擷取不會自動安裝；回傳證據仍需查核。更新與安全回復方式見 [技能文件](./scrapling-agent/SKILL.md)。
 
 研究依據、已完成的驗證與尚未量測的限制，見 [Scrapling 研究報告](./docs/research/scrapling-agents.md)。
+
+---
+
+### 📹 `video-frames`
+
+模型無法直接讀影片檔。這個 skill 用 ffmpeg 把影片拆成數量受控的影格圖片，逐格閱讀後，以時間軸寫出動態效果怎麼動：方向、時序、easing、stagger。
+
+#### 特性
+
+- **依長度決定抽格密度**：2 秒內每秒 12 格、2–5 秒每秒 8 格、較長影片總數封頂約 40 張；超過 15 秒先概覽再針對關鍵時段放大重抽
+- **單次最多讀 48 張**，影格長邊縮到 768，控制讀圖 token 成本
+- **每張影格可換算回秒數**，分析一律引用時間點；相鄰影格沒差異就說沒偵測到動態，不腦補
+- **影格寫到暫存目錄**，不寫進專案
+
+#### 📥 安裝
+
+需要 `ffmpeg` 與 `ffprobe`（macOS：`brew install ffmpeg`；Ubuntu／Debian：`sudo apt install ffmpeg`）。
+
+```bash
+npx skills add RayChang/agent-skills@video-frames
+```
+
+#### 🎬 使用
+
+把影片檔路徑給 Agent，說「分析這個影片」「這個動畫怎麼動」「看一下這個轉場」。支援 mp4、mov、webm、gif、mkv、avi。
